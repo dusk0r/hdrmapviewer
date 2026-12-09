@@ -593,7 +593,11 @@ impl HdrViewerApp {
                 pi.hdr_nits,
                 pi.hdr_log2_lum,
                 if pi.is_wide_gamut {
-                    format!("{} +{:.0}%", pi.gamut_primaries.short_label(), pi.wide_gamut_excess * 100.0)
+                    format!(
+                        "{}: {:.0}%",
+                        pi.gamut_primaries.short_label(),
+                        pi.wide_gamut_excess * 100.0
+                    )
                 } else {
                     "sRGB".to_string()
                 }
@@ -1209,7 +1213,7 @@ impl eframe::App for HdrViewerApp {
                     if let (Some(_), Some(pi)) = (self.pinned, &active_pi) {
                         let gamut_tag = if pi.is_wide_gamut {
                             format!(
-                                "{} +{:.0}%",
+                                "{}: {:.0}%",
                                 pi.gamut_primaries.short_label(),
                                 pi.wide_gamut_excess * 100.0
                             )
@@ -1286,7 +1290,7 @@ impl eframe::App for HdrViewerApp {
                         let pin_mark = if self.pinned.is_some() { "● " } else { "" };
                         let gamut_tag = if pi.is_wide_gamut {
                             format!(
-                                "{} +{:.0}%",
+                                "{}: {:.0}%",
                                 pi.gamut_primaries.short_label(),
                                 pi.wide_gamut_excess * 100.0
                             )
@@ -1916,17 +1920,17 @@ impl eframe::App for HdrViewerApp {
                                                     ui.horizontal(|ui| {
                                                         ui.colored_label(
                                                             Color32::from_rgb(0, 215, 225),
-                                                            egui::RichText::new(
+                                                            egui::RichText::new(format!(
+                                                                "{}:",
                                                                 pi.gamut_primaries.short_label(),
-                                                            )
+                                                            ))
                                                             .monospace()
                                                             .strong(),
                                                         );
                                                         ui.label(
                                                             egui::RichText::new(format!(
-                                                                "+{:.0} % {}",
+                                                                "{:.0} %",
                                                                 pi.wide_gamut_excess * 100.0,
-                                                                s.hover_over_srgb
                                                             ))
                                                             .monospace(),
                                                         );
