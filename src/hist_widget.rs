@@ -5,6 +5,14 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
 
+/// Semantic unit of a histogram's x-axis, used for precise hover tooltips.
+#[derive(Clone, Copy, Debug)]
+pub enum HistKind {
+    SdrLuma,
+    HdrLog2,
+    GainSample { gmin: f32, gmax: f32 },
+}
+
 /// Color of the strip marking the SDR range below the HDR histogram.
 fn strip_color() -> Color32 {
     Color32::from_rgba_unmultiplied(90, 150, 255, 130)
@@ -21,13 +29,14 @@ pub fn histogram(
     x_max_label: &str,
     color: Color32,
     strip_below: Option<f32>,
-    // Optional axis value (e.g. the hovered pixel's luminance) to mark with a
-    // vertical line across the plot.
+    // Optional axis value (e.g. the hovered/pinned pixel's luminance) to mark
+    // with a vertical line across the plot.
     marker: Option<f32>,
+    kind: HistKind,
     lang: crate::i18n::Lang,
 ) {
     let size = Vec2::new(ui.available_width().max(220.0), 118.0);
-    let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(28));
 
@@ -136,6 +145,42 @@ pub fn histogram(
         FontId::proportional(10.0),
         Color32::GRAY,
     );
+
+    // Interactive bin hover hairline + precise measurement tooltip.
+    if max > 0 {
+        if let Some(pos) = resp.hover_pos() {
+            if inner.contains(pos) {
+                let fx = ((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+                let bin = ((fx * 255.0).round() as usize).min(255);
+                let count = hist[bin];
+                let total: u64 = hist.iter().map(|&c| c as u64).sum();
+                let pct = if total > 0 {
+                    count as f64 / total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let hx = inner.left() + (bin as f32 / 255.0) * inner.width();
+                p.line_segment(
+                    [Pos2::new(hx, inner.top()), Pos2::new(hx, inner.bottom())],
+                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 230, 230, 150)),
+                );
+                let val_text = match kind {
+                    HistKind::SdrLuma => format!("Luma {bin} / 255"),
+                    HistKind::HdrLog2 => {
+                        let ev = axis_min + (bin as f32 / 255.0) * span;
+                        let nits = crate::gainmap::nits(ev);
+                        format!("{ev:+.2} EV ≈ {nits:.0} cd/m²")
+                    }
+                    HistKind::GainSample { gmin, gmax } => {
+                        let ev = gmin + (bin as f32 / 255.0) * (gmax - gmin);
+                        format!("Sample {bin} / 255 ({ev:+.2} EV)")
+                    }
+                };
+                let tip = format!("{val_text}  |  {count} px ({pct:.2} %)");
+                resp.on_hover_text(egui::RichText::new(tip).monospace());
+            }
+        }
+    }
 }
 
 /// Paint the 64-step overlay colormap gradient inside `bar`.
@@ -349,7 +394,7 @@ pub fn cie_chromaticity_diagram(
 
     let avail_w = ui.available_width().max(220.0);
     let total_h = 228.0;
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(28));
 
@@ -547,4 +592,60 @@ pub fn cie_chromaticity_diagram(
         FontId::proportional(9.5),
         Color32::GRAY,
     );
+
+    // Interactive CIE (x, y) hover crosshair + gamut region + bin count tooltip.
+    if let Some(pos) = resp.hover_pos() {
+        if plot.contains(pos) {
+            let cx = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0) * CIE_X_MAX;
+            let cy = ((plot.bottom() - pos.y) / plot.height()).clamp(0.0, 1.0) * CIE_Y_MAX;
+            let s = crate::i18n::strings(lang);
+            let region = if point_in_triangle([cx, cy], SRGB_PRIMARIES_XY) {
+                s.cie_in_srgb
+            } else if point_in_triangle([cx, cy], P3_PRIMARIES_XY) {
+                s.cie_in_p3
+            } else if point_in_triangle([cx, cy], BT2020_PRIMARIES_XY) {
+                s.cie_in_bt2020
+            } else {
+                s.cie_outside_gamut
+            };
+            let gx = ((cx / CIE_X_MAX) * (CIE_GRID_SIZE - 1) as f32)
+                .round()
+                .clamp(0.0, (CIE_GRID_SIZE - 1) as f32) as usize;
+            let gy = ((cy / CIE_Y_MAX) * (CIE_GRID_SIZE - 1) as f32)
+                .round()
+                .clamp(0.0, (CIE_GRID_SIZE - 1) as f32) as usize;
+            let cell_px = grid.get(gy * CIE_GRID_SIZE + gx).copied().unwrap_or(0);
+            let ch_stroke =
+                egui::Stroke::new(0.85, Color32::from_rgba_unmultiplied(230, 230, 230, 120));
+            p.line_segment(
+                [
+                    Pos2::new(pos.x, plot.top()),
+                    Pos2::new(pos.x, plot.bottom()),
+                ],
+                ch_stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(plot.left(), pos.y),
+                    Pos2::new(plot.right(), pos.y),
+                ],
+                ch_stroke,
+            );
+            let tip = format!("CIE x={cx:.3}, y={cy:.3}  |  {region}  |  {cell_px} px");
+            resp.on_hover_text(egui::RichText::new(tip).monospace());
+        }
+    }
+}
+
+/// 2D barycentric point-in-triangle test for CIE `(x, y)` gamut classification.
+fn point_in_triangle(p: [f32; 2], tri: [[f32; 2]; 3]) -> bool {
+    let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let d1 = cross(tri[0], tri[1], p);
+    let d2 = cross(tri[1], tri[2], p);
+    let d3 = cross(tri[2], tri[0], p);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
 }
