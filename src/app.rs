@@ -2190,7 +2190,7 @@ impl eframe::App for HdrViewerApp {
                     )
                 {
                     if let Some(img) = &self.image {
-                        let (title, min_l, max_l) = match display_mode {
+                        let (title, min_l, max_l, diverging) = match display_mode {
                             ViewMode::OverlayColorScale => {
                                 let amax = self
                                     .analysis
@@ -2205,11 +2205,13 @@ impl eframe::App for HdrViewerApp {
                                         amax,
                                         crate::gainmap::nits(amax)
                                     ),
+                                    false,
                                 )
                             }
                             _ => {
                                 let m = img.metadata.clone().unwrap_or_default();
                                 let (gmin, gmax) = m.gain_range_all();
+                                let is_div = gmin < -0.015 && gmax > 0.015;
                                 let left = if gmin < -1e-4 {
                                     format!(
                                         "{:+.2} EV (×{:.2}, {})",
@@ -2218,7 +2220,7 @@ impl eframe::App for HdrViewerApp {
                                         s.legend_darker
                                     )
                                 } else if gmin.abs() <= 1e-4 {
-                                    format!("0.00 EV (×1.00, {})", s.legend_unchanged)
+                                    format!("0.00 EV ({})", s.legend_unchanged)
                                 } else {
                                     format!("{:+.2} EV (×{:.2}, min)", gmin, 2f32.powf(gmin))
                                 };
@@ -2228,10 +2230,12 @@ impl eframe::App for HdrViewerApp {
                                     2f32.powf(gmax),
                                     s.legend_brighter
                                 );
-                                (s.legend_cs_all_title, left, right)
+                                (s.legend_cs_all_title, left, right, is_div)
                             }
                         };
-                        hist_widget::color_scale_overlay(&ctx, panel_rect, title, &min_l, &max_l);
+                        hist_widget::color_scale_overlay(
+                            &ctx, panel_rect, title, &min_l, &max_l, diverging,
+                        );
                     }
                 } else if show_legend && display_mode == ViewMode::OverlayHdrAndGamut {
                     if let Some(img) = &self.image {

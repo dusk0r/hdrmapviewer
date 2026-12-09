@@ -184,11 +184,15 @@ pub fn histogram(
 }
 
 /// Paint the 64-step overlay colormap gradient inside `bar`.
-fn paint_colormap_bar(p: &egui::Painter, bar: Rect) {
+fn paint_colormap_bar(p: &egui::Painter, bar: Rect, diverging: bool) {
     let n = 64;
     for i in 0..n {
         let t = i as f32 / (n - 1) as f32;
-        let c = crate::render::colormap(t);
+        let c = if diverging {
+            crate::render::colormap_diverging(t * 2.0 - 1.0)
+        } else {
+            crate::render::colormap(t)
+        };
         let x0 = bar.left() + i as f32 * bar.width() / n as f32;
         let x1 = bar.left() + (i + 1) as f32 * bar.width() / n as f32;
         p.rect_filled(
@@ -207,6 +211,7 @@ pub fn color_scale_overlay(
     title: &str,
     min_label: &str,
     max_label: &str,
+    diverging: bool,
 ) {
     let compact = panel_rect.width() < 520.0;
     let margin = if compact { 8.0 } else { 16.0 };
@@ -254,7 +259,7 @@ pub fn color_scale_overlay(
         Pos2::new(inner_left, bar_top),
         Pos2::new(inner_right, bar_top + bar_h),
     );
-    paint_colormap_bar(&p, bar);
+    paint_colormap_bar(&p, bar, diverging);
     let label_y = bar.bottom() + 4.0;
     p.text(
         Pos2::new(inner_left, label_y),
@@ -263,6 +268,15 @@ pub fn color_scale_overlay(
         FontId::proportional(10.0),
         Color32::from_gray(215),
     );
+    if diverging {
+        p.text(
+            Pos2::new(bar.center().x, label_y),
+            Align2::CENTER_TOP,
+            "0 EV",
+            FontId::proportional(10.0),
+            Color32::from_gray(180),
+        );
+    }
     p.text(
         Pos2::new(inner_right, label_y),
         Align2::RIGHT_TOP,

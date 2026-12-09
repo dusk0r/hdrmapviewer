@@ -78,6 +78,35 @@ pub fn colormap(t: f32) -> [u8; 3] {
     ]
 }
 
+/// Diverging colormap for signed gain in `[-1, +1]`:
+/// `-1` = deep blue (darkened), `0` = neutral gray (unchanged), `+1` = red (brightened).
+pub fn colormap_diverging(t: f32) -> [u8; 3] {
+    let stops: [(f32, [u8; 3]); 5] = [
+        (-1.0, [30, 80, 255]),
+        (-0.35, [0, 210, 235]),
+        (0.0, [110, 110, 115]),
+        (0.35, [255, 225, 30]),
+        (1.0, [255, 35, 35]),
+    ];
+    let t = t.clamp(-1.0, 1.0);
+    let mut idx = 0;
+    while idx < stops.len() - 2 && t > stops[idx + 1].0 {
+        idx += 1;
+    }
+    let (t0, c0) = stops[idx];
+    let (t1, c1) = stops[idx + 1];
+    let f = if t1 > t0 {
+        ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * f) as u8,
+        (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * f) as u8,
+        (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * f) as u8,
+    ]
+}
+
 const DIM: f32 = 0.35;
 const PINK: [u8; 3] = [255, 20, 147];
 /// Class colors for `ViewMode::OverlayHdrAndGamut` (shared with the viewport legend).
@@ -203,24 +232,44 @@ pub fn render_with_progress(
                 ]
             }
             ViewMode::OverlayColorScaleAll => {
-                // Color scale over ALL pixels: apply the gain physically in linear
-                // light (brighter/darker per ISO 21496-1) and blend with the color
-                // scale encoding the signed gain over [gmin_all, gmax_all].
+                // Color scale over ALL pixels with gain-proportional alpha:
+                // - Unchanged pixels (|gain| <= 0.015 EV) stay calm dimmed grayscale (alpha = 0).
+                // - Signed gain maps (gmin < 0 < gmax) use a diverging blue <- gray -> yellow/red
+                //   scale centered at 0 EV; one-sided gain maps scale from 0 EV to max.
+                const GAIN_EPS: f32 = 0.015;
                 let hp = eval.eval_pixel(i, rgb);
-                let t = if gmax_all > gmin_all {
-                    eval.meta().normalized_gain_from_log2(hp.eff_log2_gain)
+                let gray = linear_to_srgb(hp.hdr_lin_lum.clamp(0.0, 1.0)) * 255.0 * 0.65;
+                let g = hp.eff_log2_gain;
+                if g.abs() <= GAIN_EPS {
+                    let v = gray.round() as u8;
+                    [v, v, v, 255]
                 } else {
-                    0.5
-                };
-                let c = colormap(t);
-                let a = 0.45f32;
-                let gray = linear_to_srgb(hp.hdr_lin_lum.clamp(0.0, 1.0)) * 255.0;
-                [
-                    (gray * (1.0 - a) + c[0] as f32 * a).round() as u8,
-                    (gray * (1.0 - a) + c[1] as f32 * a).round() as u8,
-                    (gray * (1.0 - a) + c[2] as f32 * a).round() as u8,
-                    255,
-                ]
+                    let diverging = gmin_all < -GAIN_EPS && gmax_all > GAIN_EPS;
+                    let (c, a) = if diverging {
+                        if g < 0.0 {
+                            let s = (-g / (-gmin_all).max(1e-4)).clamp(0.0, 1.0);
+                            (colormap_diverging(-s), 0.25 + 0.60 * s.sqrt())
+                        } else {
+                            let s = (g / gmax_all.max(1e-4)).clamp(0.0, 1.0);
+                            (colormap_diverging(s), 0.25 + 0.60 * s.sqrt())
+                        }
+                    } else {
+                        let max_abs = gmax_all.abs().max(gmin_all.abs()).max(1e-4);
+                        let s = (g.abs() / max_abs).clamp(0.0, 1.0);
+                        let col = if g >= 0.0 {
+                            colormap(s)
+                        } else {
+                            colormap_diverging(-s)
+                        };
+                        (col, 0.22 + 0.63 * s.sqrt())
+                    };
+                    [
+                        (gray * (1.0 - a) + c[0] as f32 * a).round() as u8,
+                        (gray * (1.0 - a) + c[1] as f32 * a).round() as u8,
+                        (gray * (1.0 - a) + c[2] as f32 * a).round() as u8,
+                        255,
+                    ]
+                }
             }
             ViewMode::OverlayHdrHighlight => {
                 // Render SDR pixels (<= SDR white) as a calm dimmed monochrome backdrop
@@ -419,16 +468,16 @@ mod tests {
             assert_eq!(p[0], p[1], "{mode:?}: base not grayscale: {p:?}");
             assert_eq!(p[1], p[2], "{mode:?}: base not grayscale: {p:?}");
         }
-        // ColorScaleAll: colormap tint (alpha 0.45) over a uniform gray base
+        // ColorScaleAll: unchanged pixel (gain = 0) stays pure neutral grayscale (alpha = 0)
         let out = render(&img, ViewMode::OverlayColorScaleAll, 2.0);
         let p = out.get_pixel(0, 0).0;
-        let c = colormap(0.0); // gain_map_min = 0 -> t = 0
-        let gray: Vec<f32> = (0..3)
-            .map(|i| (p[i] as f32 - c[i] as f32 * 0.45) / 0.55)
-            .collect();
-        assert!(
-            (gray[0] - gray[1]).abs() < 1.0 && (gray[1] - gray[2]).abs() < 1.0,
-            "ColorScaleAll: base under tint not grayscale: {p:?} {gray:?}"
+        assert_eq!(
+            p[0], p[1],
+            "ColorScaleAll: unchanged pixel must be neutral gray: {p:?}"
+        );
+        assert_eq!(
+            p[1], p[2],
+            "ColorScaleAll: unchanged pixel must be neutral gray: {p:?}"
         );
     }
 

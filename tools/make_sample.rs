@@ -69,8 +69,164 @@ fn encode_jpeg_gray(w: u32, h: u32, px: &[u8], quality: u8) -> Vec<u8> {
     out
 }
 
+/// Rebalance an existing Ultra-HDR JPEG so that its SDR base image is lifted in
+/// shadows/midtones while its gain map contains BOTH negative (darkening) and
+/// positive (brightening) gains that reconstruct the exact same HDR image.
+fn rebalance_signed(in_path: &str, out_path: &str) {
+    use hdrmapviewer::colorspace::ICC_MAGIC;
+    use hdrmapviewer::gainmap::{linear_to_srgb, srgb_to_linear};
+    use hdrmapviewer::jpeg_segments::{self, APP2};
+    use hdrmapviewer::model;
+
+    let raw_in = std::fs::read(in_path).expect("read input JPEG");
+    let img = model::load_from_bytes(in_path, &raw_in).expect("decode input Ultra-HDR JPEG");
+    let meta = img
+        .metadata
+        .as_ref()
+        .expect("input JPEG has no gain map metadata");
+    let gm = img.gain_map.as_ref().expect("input JPEG has no gain map");
+
+    // Preserve any embedded ICC profile segments from the original JPEG.
+    let icc_segments: Vec<Vec<u8>> = jpeg_segments::parse_segments(&raw_in)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.marker == APP2 && s.payload.starts_with(ICC_MAGIC))
+        .map(|s| s.payload.to_vec())
+        .collect();
+
+    let (w, h) = img.base.dimensions();
+    let n = (w * h) as usize;
+    let src = img.base.as_raw();
+    let mut new_base = vec![0u8; n * 3];
+    let mut new_gains = vec![0.0f32; n];
+    let l_target = 2f32.powf(1.7); // +1.7 EV shadow/midtone lift in SDR base
+    let mut g_min = f32::INFINITY;
+    let mut g_max = f32::NEG_INFINITY;
+
+    for i in 0..n {
+        let lin = [
+            srgb_to_linear(src[i * 3] as f32 / 255.0),
+            srgb_to_linear(src[i * 3 + 1] as f32 / 255.0),
+            srgb_to_linear(src[i * 3 + 2] as f32 / 255.0),
+        ];
+        let g_old = meta.log2_gain(gm.samples[i]);
+        let m = lin[0].max(lin[1]).max(lin[2]);
+        // Smooth, strictly non-clipping lift: L(0) = 2^1.7, L(1) = 1.0, m * L(m) <= 1.0
+        let lift = l_target / (1.0 + (l_target - 1.0) * m.powf(1.2));
+        for c in 0..3 {
+            let v = (lin[c] * lift).clamp(0.0, 1.0);
+            new_base[i * 3 + c] = (linear_to_srgb(v) * 255.0).round() as u8;
+        }
+        let g_new = g_old - lift.log2();
+        g_min = g_min.min(g_new);
+        g_max = g_max.max(g_new);
+        new_gains[i] = g_new;
+    }
+
+    // Downsample gain map to 1/2 resolution (box average) for crisp, low-halo reconstruction.
+    let gw = (w / 2).max(1);
+    let gh = (h / 2).max(1);
+    let span = (g_max - g_min).max(1e-4);
+    let mut gm_u8 = vec![0u8; (gw * gh) as usize];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let x0 = (gx * 2).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let y0 = (gy * 2).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let avg = 0.25
+                * (new_gains[(y0 * w + x0) as usize]
+                    + new_gains[(y0 * w + x1) as usize]
+                    + new_gains[(y1 * w + x0) as usize]
+                    + new_gains[(y1 * w + x1) as usize]);
+            let norm = ((avg - g_min) / span).clamp(0.0, 1.0);
+            gm_u8[(gy * gw + gx) as usize] = (norm * 255.0).round() as u8;
+        }
+    }
+
+    let base_jpg = encode_jpeg_rgb(w, h, &new_base, 92);
+    let gm_jpg = encode_jpeg_gray(gw, gh, &gm_u8, 94);
+
+    let xmp = format!(
+        "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gainmap/1.0/\"\n    hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"{g_min:.6}\" hdrgm:GainMapMax=\"{g_max:.6}\"\n    hdrgm:Gamma=\"1.000000\" hdrgm:OffsetSDR=\"0.000000\" hdrgm:OffsetHDR=\"0.000000\"\n    hdrgm:HDRCapacityMin=\"0.000000\" hdrgm:HDRCapacityMax=\"{:.6}\"\n    hdrgm:BaseRenditionIsHDR=\"False\">\n   <Container:Directory>\n    <rdf:Seq>\n     <rdf:li rdf:parseType=\"Resource\">\n      <Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/>\n     </rdf:li>\n     <rdf:li rdf:parseType=\"Resource\">\n      <Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"{}\"/>\n     </rdf:li>\n    </rdf:Seq>\n   </Container:Directory>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        meta.hdr_capacity_max,
+        gm_jpg.len()
+    );
+
+    let mut file: Vec<u8> = Vec::new();
+    file.write_all(&base_jpg[..2]).unwrap(); // SOI
+
+    // APP1 XMP
+    let xmp_full = format!("http://ns.adobe.com/xap/1.0/\0{xmp}");
+    file.write_all(&[0xFF, 0xE1]).unwrap();
+    file.write_all(&((xmp_full.len() + 2) as u16).to_be_bytes())
+        .unwrap();
+    file.write_all(xmp_full.as_bytes()).unwrap();
+
+    // Preserved ICC APP2 chunks
+    for payload in &icc_segments {
+        file.write_all(&[0xFF, 0xE2]).unwrap();
+        file.write_all(&((payload.len() + 2) as u16).to_be_bytes())
+            .unwrap();
+        file.write_all(payload).unwrap();
+    }
+
+    // APP2 MPF
+    let app2_payload_start = file.len() + 2 + 2;
+    let tiff_start = app2_payload_start + 4;
+    let app2_len = 4 + 8 + 2 + 12 * 2 + 4 + 16 * 2;
+    let gm_abs = app2_payload_start + app2_len + (base_jpg.len() - 2);
+    let gm_off = (gm_abs - tiff_start) as u32;
+
+    let mut mpf: Vec<u8> = Vec::new();
+    mpf.extend_from_slice(b"MPF\0");
+    mpf.extend_from_slice(b"II");
+    mpf.extend_from_slice(&42u16.to_le_bytes());
+    mpf.extend_from_slice(&8u32.to_le_bytes());
+    mpf.extend_from_slice(&2u16.to_le_bytes());
+    mpf.extend_from_slice(&0xB001u16.to_le_bytes());
+    mpf.extend_from_slice(&4u16.to_le_bytes());
+    mpf.extend_from_slice(&1u32.to_le_bytes());
+    mpf.extend_from_slice(&2u32.to_le_bytes());
+    let mpentry_off = 8 + 2 + 12 * 2 + 4;
+    mpf.extend_from_slice(&0xB002u16.to_le_bytes());
+    mpf.extend_from_slice(&7u16.to_le_bytes());
+    mpf.extend_from_slice(&32u32.to_le_bytes());
+    mpf.extend_from_slice(&(mpentry_off as u32).to_le_bytes());
+    mpf.extend_from_slice(&0u32.to_le_bytes());
+    for (size, off) in [(base_jpg.len() as u32, 0u32), (gm_jpg.len() as u32, gm_off)] {
+        mpf.extend_from_slice(&0u32.to_le_bytes());
+        mpf.extend_from_slice(&size.to_le_bytes());
+        mpf.extend_from_slice(&off.to_le_bytes());
+        mpf.extend_from_slice(&0u16.to_le_bytes());
+        mpf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    file.write_all(&[0xFF, 0xE2]).unwrap();
+    file.write_all(&((mpf.len() + 2) as u16).to_be_bytes())
+        .unwrap();
+    file.write_all(&mpf).unwrap();
+
+    file.write_all(&base_jpg[2..]).unwrap();
+    file.write_all(&gm_jpg).unwrap();
+
+    std::fs::write(out_path, &file).unwrap();
+    println!(
+        "rebalanced {in_path} -> {out_path}: {w}x{h}, gain [{g_min:+.3} .. {g_max:+.3}] EV, base {} B, gm {} B ({gw}x{gh})",
+        base_jpg.len(),
+        gm_jpg.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--rebalance-signed") {
+        if args.len() != 3 {
+            eprintln!("usage: make_sample --rebalance-signed <in.jpg> <out.jpg>");
+            std::process::exit(2);
+        }
+        rebalance_signed(&args[1], &args[2]);
+        return;
+    }
     if args.is_empty() {
         eprintln!(
             "usage: make_sample <output.jpg> [width] [height] [exif-orientation 1-8] [colorspace: srgb|p3|adobe|bt2020|romm]"
