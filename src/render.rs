@@ -1,13 +1,8 @@
 //! Rendering of the different view modes into an RGBA image (pure Rust,
 //! image crate only; the GUI converts it to an egui texture).
 
-use crate::colorspace::{
-    mat3_mul, wide_gamut_excess, GainColorSpace, P3_LUMA, P3_TO_SRGB, SRGB_LUMA, SRGB_TO_P3,
-};
-use crate::gainmap::{
-    apply_gain_linear, apply_gain_rgb, linear_to_srgb, srgb_to_linear, srgb_to_linear_lut,
-    GainMapMetadata,
-};
+use crate::colorspace::{wide_gamut_excess, SRGB_LUMA};
+use crate::gainmap::{linear_to_srgb, srgb_to_linear, HdrEvaluator};
 use crate::model::LoadedImage;
 use image::{Rgba, RgbaImage};
 
@@ -114,67 +109,12 @@ pub fn render_with_progress(
     let (w, h) = img.base.dimensions();
     let n = (w * h) as usize;
     let mut out = RgbaImage::new(w, h);
-    let meta: GainMapMetadata = img.metadata.clone().unwrap_or_default();
-    let gain_lut = meta.gain_lut();
-    let gain_luts_rgb = meta.gain_luts_rgb();
-    let gain_cs = img.gain_color_space();
+    let eval = HdrEvaluator::new(img);
     let hdr_primaries = img.hdr_primaries();
-    let (gmin_all, gmax_all) = meta.gain_range_all();
-    let lin_lut = srgb_to_linear_lut();
+    let (gmin_all, gmax_all) = eval.meta().gain_range_all();
+    let lin_lut = eval.lin_lut();
     let gm = img.gain_map.as_ref();
     let px = img.base.as_raw();
-
-    // Compute `(hdr_srgb_linear, hdr_luminance_linear, eff_log2_gain, hdr_in_primaries)` for pixel `i`.
-    let eval_hdr = |i: usize, r: u8, g: u8, b: u8| -> ([f32; 3], f32, f32, [f32; 3]) {
-        let sdr_lin = [
-            lin_lut[r as usize],
-            lin_lut[g as usize],
-            lin_lut[b as usize],
-        ];
-        if let Some(rgb_gm) = gm.and_then(|m| m.rgb_samples.as_ref()) {
-            let sr = ((rgb_gm[i][0].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-            let sg = ((rgb_gm[i][1].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-            let sb = ((rgb_gm[i][2].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-            let lg = [
-                gain_luts_rgb[0][sr],
-                gain_luts_rgb[1][sg],
-                gain_luts_rgb[2][sb],
-            ];
-            let eff_lg = SRGB_LUMA[0] * lg[0] + SRGB_LUMA[1] * lg[1] + SRGB_LUMA[2] * lg[2];
-            match gain_cs {
-                GainColorSpace::AlternateDisplayP3 => {
-                    let base_p3 = mat3_mul(&SRGB_TO_P3, sdr_lin).map(|v| v.max(0.0));
-                    let hdr_p3 = apply_gain_rgb(base_p3, lg, &meta).map(|v| v.max(0.0));
-                    let hdr_lum =
-                        (P3_LUMA[0] * hdr_p3[0] + P3_LUMA[1] * hdr_p3[1] + P3_LUMA[2] * hdr_p3[2])
-                            .max(1e-9);
-                    let hdr_srgb = mat3_mul(&P3_TO_SRGB, hdr_p3).map(|v| v.max(0.0));
-                    (hdr_srgb, hdr_lum, eff_lg, hdr_p3)
-                }
-                GainColorSpace::Base => {
-                    let hdr_rgb = apply_gain_rgb(sdr_lin, lg, &meta).map(|v| v.max(0.0));
-                    let hdr_lum = (SRGB_LUMA[0] * hdr_rgb[0]
-                        + SRGB_LUMA[1] * hdr_rgb[1]
-                        + SRGB_LUMA[2] * hdr_rgb[2])
-                        .max(1e-9);
-                    (hdr_rgb, hdr_lum, eff_lg, hdr_rgb)
-                }
-            }
-        } else {
-            let lg = match gm {
-                Some(m) => {
-                    let idx = (m.samples[i].clamp(0.0, 1.0) * 255.0).round() as usize;
-                    gain_lut[idx.min(255)]
-                }
-                None => 0.0,
-            };
-            let sdr_lin_lum =
-                SRGB_LUMA[0] * sdr_lin[0] + SRGB_LUMA[1] * sdr_lin[1] + SRGB_LUMA[2] * sdr_lin[2];
-            let hdr_lum = apply_gain_linear(sdr_lin_lum, lg, &meta).max(1e-9);
-            let hdr_rgb = sdr_lin.map(|c| apply_gain_linear(c, lg, &meta).max(0.0));
-            (hdr_rgb, hdr_lum, lg, hdr_rgb)
-        }
-    };
 
     let report_every = (n / 64).max(1);
     for i in 0..n {
@@ -184,6 +124,7 @@ pub fn render_with_progress(
         let r = px[i * 3];
         let g = px[i * 3 + 1];
         let b = px[i * 3 + 2];
+        let rgb = [r, g, b];
         let p = match mode {
             ViewMode::Sdr => [r, g, b, 255],
             ViewMode::GainMapGray => match gm {
@@ -203,22 +144,22 @@ pub fn render_with_progress(
                 None => [40, 40, 40, 255],
             },
             ViewMode::HdrPreview => {
-                let (hdr_rgb, _, _, _) = eval_hdr(i, r, g, b);
+                let hp = eval.eval_pixel(i, rgb);
                 let exposure = 2f32.powf(-hdr_axis_max.max(0.01));
-                let mut rgb = [0u8; 3];
+                let mut out_rgb = [0u8; 3];
                 for c in 0..3 {
                     // simple exponential tonemap into [0, 1]
-                    let tm = 1.0 - (-hdr_rgb[c] * exposure).exp();
-                    rgb[c] = (linear_to_srgb(tm.clamp(0.0, 1.0)) * 255.0) as u8;
+                    let tm = 1.0 - (-hp.hdr_srgb[c] * exposure).exp();
+                    out_rgb[c] = (linear_to_srgb(tm.clamp(0.0, 1.0)) * 255.0) as u8;
                 }
-                [rgb[0], rgb[1], rgb[2], 255]
+                [out_rgb[0], out_rgb[1], out_rgb[2], 255]
             }
             ViewMode::OverlayPink | ViewMode::OverlayColorScale => {
                 // Mark only pixels whose HDR luminance exceeds SDR white
                 // (log2 ratio > 0); intensity scales with the overshoot.
                 // Base image is dimmed *grayscale* so the overlay color pops.
-                let (_, hdr_lin_lum, _, _) = eval_hdr(i, r, g, b);
-                let l2 = hdr_lin_lum.log2();
+                let hp = eval.eval_pixel(i, rgb);
+                let l2 = hp.hdr_lin_lum.log2();
                 let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) * DIM;
                 let base = [lum as u8, lum as u8, lum as u8];
                 let (or, og, ob, alpha) = if l2 <= HDR_EPS_LOG2 {
@@ -246,15 +187,15 @@ pub fn render_with_progress(
                 // Color scale over ALL pixels: apply the gain physically in linear
                 // light (brighter/darker per ISO 21496-1) and blend with the color
                 // scale encoding the signed gain over [gmin_all, gmax_all].
-                let (_, hdr_lin_lum, lg, _) = eval_hdr(i, r, g, b);
+                let hp = eval.eval_pixel(i, rgb);
                 let t = if gmax_all > gmin_all {
-                    ((lg - gmin_all) / (gmax_all - gmin_all)).clamp(0.0, 1.0)
+                    eval.meta().normalized_gain_from_log2(hp.eff_log2_gain)
                 } else {
                     0.5
                 };
                 let c = colormap(t);
                 let a = 0.45f32;
-                let gray = linear_to_srgb(hdr_lin_lum.clamp(0.0, 1.0)) * 255.0;
+                let gray = linear_to_srgb(hp.hdr_lin_lum.clamp(0.0, 1.0)) * 255.0;
                 [
                     (gray * (1.0 - a) + c[0] as f32 * a).round() as u8,
                     (gray * (1.0 - a) + c[1] as f32 * a).round() as u8,
@@ -266,11 +207,11 @@ pub fn render_with_progress(
                 // Render SDR pixels (<= SDR white) as a calm dimmed monochrome backdrop
                 // and pop only HDR pixels (> SDR white) in full natural color, mapped
                 // perceptually across the upper display brightness range.
-                let (hdr_rgb, hdr_lin_lum, _, _) = eval_hdr(i, r, g, b);
+                let hp = eval.eval_pixel(i, rgb);
                 let sdr_lin_lum = SRGB_LUMA[0] * lin_lut[r as usize]
                     + SRGB_LUMA[1] * lin_lut[g as usize]
                     + SRGB_LUMA[2] * lin_lut[b as usize];
-                let l2 = hdr_lin_lum.log2();
+                let l2 = hp.hdr_lin_lum.log2();
                 if l2 <= HDR_EPS_LOG2 {
                     let gray =
                         (linear_to_srgb(sdr_lin_lum.clamp(0.0, 1.0)) * 255.0 * SDR_MONO_DIM) as u8;
@@ -280,12 +221,12 @@ pub fn render_with_progress(
                     let target_srgb =
                         HDR_HIGHLIGHT_FLOOR_SRGB + (1.0 - HDR_HIGHLIGHT_FLOOR_SRGB) * t;
                     let target_lum = srgb_to_linear(target_srgb);
-                    let hdr_rgb_lum = (SRGB_LUMA[0] * hdr_rgb[0]
-                        + SRGB_LUMA[1] * hdr_rgb[1]
-                        + SRGB_LUMA[2] * hdr_rgb[2])
+                    let hdr_rgb_lum = (SRGB_LUMA[0] * hp.hdr_srgb[0]
+                        + SRGB_LUMA[1] * hp.hdr_srgb[1]
+                        + SRGB_LUMA[2] * hp.hdr_srgb[2])
                         .max(1e-9);
                     let scale = target_lum / hdr_rgb_lum;
-                    let mut scaled = hdr_rgb.map(|c| c * scale);
+                    let mut scaled = hp.hdr_srgb.map(|c| c * scale);
                     // Preserve hue and luminance by desaturating softly toward target_lum
                     // whenever a channel exceeds display white (1.0).
                     let max_ch = scaled[0].max(scaled[1]).max(scaled[2]);
@@ -307,8 +248,8 @@ pub fn render_with_progress(
                 // Render in-sRGB pixels as a calm dimmed monochrome backdrop and
                 // highlight only wide-gamut pixels (outside sRGB) in their vivid
                 // hue, scaled by how far they extend toward the P3/BT.2020 boundary.
-                let (_, _, _, hdr_prim) = eval_hdr(i, r, g, b);
-                let excess = wide_gamut_excess(hdr_prim, hdr_primaries);
+                let hp = eval.eval_pixel(i, rgb);
+                let excess = wide_gamut_excess(hp.hdr_primaries_rgb, hdr_primaries);
                 if excess <= 0.0 {
                     let sdr_lin_lum = SRGB_LUMA[0] * lin_lut[r as usize]
                         + SRGB_LUMA[1] * lin_lut[g as usize]
@@ -317,7 +258,9 @@ pub fn render_with_progress(
                         (linear_to_srgb(sdr_lin_lum.clamp(0.0, 1.0)) * 255.0 * SDR_MONO_DIM) as u8;
                     [gray, gray, gray, 255]
                 } else {
-                    let srgb_pos = hdr_primaries.to_srgb_linear(hdr_prim).map(|c| c.max(0.0));
+                    let srgb_pos = hdr_primaries
+                        .to_srgb_linear(hp.hdr_primaries_rgb)
+                        .map(|c| c.max(0.0));
                     let max_ch = srgb_pos[0].max(srgb_pos[1]).max(srgb_pos[2]).max(1e-9);
                     let target_peak_srgb =
                         HDR_HIGHLIGHT_FLOOR_SRGB + (1.0 - HDR_HIGHLIGHT_FLOOR_SRGB) * excess;
@@ -337,10 +280,10 @@ pub fn render_with_progress(
                 // - HDR only (> SDR white, in sRGB): orange
                 // - Wide gamut only (> sRGB, <= SDR white): cyan
                 // - Both HDR and wide gamut: magenta
-                let (_, hdr_lin_lum, _, hdr_prim) = eval_hdr(i, r, g, b);
-                let l2 = hdr_lin_lum.log2();
+                let hp = eval.eval_pixel(i, rgb);
+                let l2 = hp.hdr_lin_lum.log2();
                 let is_hdr = l2 > HDR_EPS_LOG2;
-                let excess = wide_gamut_excess(hdr_prim, hdr_primaries);
+                let excess = wide_gamut_excess(hp.hdr_primaries_rgb, hdr_primaries);
                 let is_wg = excess > 0.0;
                 let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) * DIM;
                 let base = [lum as u8, lum as u8, lum as u8];

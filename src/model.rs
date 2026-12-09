@@ -1,11 +1,42 @@
-//! Loading and format sniffing. Dispatches to a per-format backend and
-//! produces a format-independent [`LoadedImage`].
+//! Format-independent image model, magic-byte sniffing, and the [`FormatBackend`]
+//! trait implemented by the JPEG, AVIF, HEIF/HEIC, and JPEG XL backends.
 
+use crate::avif::AvifBackend;
 use crate::gainmap::GainMapMetadata;
-use crate::jpeg_segments::{self, Segment, APP2};
-use crate::{avif, colorspace, exif, heif, iso21496, iso21496_meta, jxl, mpf, rotate, xmp};
+use crate::heif::HeifBackend;
+use crate::jpeg::JpegBackend;
+use crate::jxl::JxlBackend;
+use crate::{colorspace, exif, isobmff, rotate};
 use image::{imageops, GrayImage, RgbImage};
 use std::path::{Path, PathBuf};
+
+/// Raw (unrotated, native-resolution) gain-map image returned by a [`FormatBackend`].
+pub enum RawGainMap {
+    Mono(GrayImage),
+    Rgb(RgbImage),
+}
+
+/// Format-independent intermediate output returned by a [`FormatBackend`] before
+/// shared post-processing (EXIF orientation + bilinear gain-map resampling).
+pub struct DecodedImage {
+    pub format_name: &'static str,
+    pub base: RgbImage,
+    pub gain_map: Option<RawGainMap>,
+    pub gain_map_bytes: Option<usize>,
+    pub metadata: Option<GainMapMetadata>,
+    pub color_space: Option<String>,
+    pub alt_color_space: Option<String>,
+    pub raw_meta: Vec<(String, String)>,
+    pub iso21496_raw: Option<Vec<u8>>,
+    /// EXIF orientation (1..=8) still to be applied uniformly to `base` and `gain_map`.
+    /// Set to `1` if the decoder already applied container/EXIF transforms.
+    pub orientation: u16,
+}
+
+/// Common interface implemented by every image format backend.
+pub trait FormatBackend {
+    fn decode(data: &[u8]) -> Result<DecodedImage, String>;
+}
 
 /// Gain map resampled (bilinear) to the base image size, samples in [0, 1].
 pub struct GainMap {
@@ -32,14 +63,14 @@ pub struct LoadedImage {
     /// Detected alternate/HDR color space when present (e.g. Display P3 ICC on
     /// the gain-map JPEG or `colr` on a `tmap` item).
     pub alt_color_space: Option<String>,
-    /// SDR base rendition, 8-bit sRGB.
+    /// SDR base rendition, 8-bit RGB.
     pub base: RgbImage,
     /// Gain map (resampled to base size) if present.
     pub gain_map: Option<GainMap>,
     /// Compressed size of the gain map in bytes (JPEG: MPF item length,
-    /// AVIF: iloc extent of the gain-map item, JXL: codestream length in jhgm).
+    /// AVIF/HEIF: iloc extent(s), JXL: codestream length in jhgm).
     pub gain_map_bytes: Option<usize>,
-    /// Parsed `hdrgm:` metadata if present.
+    /// Parsed `hdrgm:` / ISO 21496-1 / Apple metadata if present.
     pub metadata: Option<GainMapMetadata>,
     /// Raw key/value metadata for the info panel.
     pub raw_meta: Vec<(String, String)>,
@@ -102,8 +133,7 @@ pub fn sniff(data: &[u8]) -> Format {
         return Format::Jpeg;
     }
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        // ISOBMFF: HEIF brands -> HEIC, AVIF brands (or unknown) -> AVIF path
-        return if crate::heif::is_heif_brand(data) {
+        return if isobmff::is_heif_brand(data) {
             Format::Heif
         } else {
             Format::Avif
@@ -127,14 +157,57 @@ pub fn load(path: &Path) -> Result<LoadedImage, String> {
     load_from_bytes(&name, &data)
 }
 
-/// Load from an in-memory buffer (used by the wasm web version).
+/// Load from an in-memory buffer (used by desktop and WASM web builds).
 pub fn load_from_bytes(name: &str, data: &[u8]) -> Result<LoadedImage, String> {
-    match sniff(data) {
-        Format::Jpeg => load_jpeg(Path::new(name), data),
-        Format::Avif => avif::load_avif(Path::new(name), data),
-        Format::Heif => heif::load_heif(Path::new(name), data),
-        Format::Jxl => jxl::load_jxl(Path::new(name), data),
-        Format::Unknown => Err("unbekanntes Bildformat".into()),
+    let decoded = match sniff(data) {
+        Format::Jpeg => JpegBackend::decode(data)?,
+        Format::Avif => AvifBackend::decode(data)?,
+        Format::Heif => HeifBackend::decode(data)?,
+        Format::Jxl => JxlBackend::decode(data)?,
+        Format::Unknown => return Err("unbekanntes Bildformat".into()),
+    };
+    Ok(finalize_decoded(Path::new(name), data.len(), decoded))
+}
+
+/// Shared post-processing across all backends: apply EXIF orientation uniformly
+/// to both base image and gain map, record it in `raw_meta`, and resample the
+/// gain map to match the base image dimensions.
+fn finalize_decoded(path: &Path, file_bytes: usize, dec: DecodedImage) -> LoadedImage {
+    let orient = dec.orientation;
+    let base = rotate::orient_owned(dec.base, orient);
+    let (w, h) = base.dimensions();
+
+    let gain_map = dec.gain_map.map(|gm| match gm {
+        RawGainMap::Mono(gray) => build_gain_map(rotate::orient_owned(gray, orient), w, h),
+        RawGainMap::Rgb(rgb) => build_gain_map_rgb(rotate::orient_owned(rgb, orient), w, h),
+    });
+
+    let mut raw_meta = dec.raw_meta;
+    if orient != 1 {
+        raw_meta.insert(
+            0,
+            (
+                "EXIF-Orientierung".into(),
+                format!(
+                    "{} (wurde angewendet)",
+                    exif::orientation_description(orient)
+                ),
+            ),
+        );
+    }
+
+    LoadedImage {
+        path: path.to_path_buf(),
+        format: dec.format_name.into(),
+        file_bytes,
+        color_space: dec.color_space,
+        alt_color_space: dec.alt_color_space,
+        base,
+        gain_map,
+        gain_map_bytes: dec.gain_map_bytes,
+        metadata: dec.metadata,
+        raw_meta,
+        iso21496_raw: dec.iso21496_raw,
     }
 }
 
@@ -177,200 +250,3 @@ pub fn build_gain_map_rgb(rgb: RgbImage, w: u32, h: u32) -> GainMap {
         rgb_samples: Some(rgb_samples),
     }
 }
-
-fn load_jpeg(path: &Path, data: &[u8]) -> Result<LoadedImage, String> {
-    let segments = jpeg_segments::parse_segments(data)?;
-
-    let mut xmp = xmp::extract_xmp(&segments)
-        .map(|x| xmp::parse_xmp(&x))
-        .unwrap_or_default();
-    let mut iso21496_raw = iso21496::find(&segments);
-
-    // --- locate the gain-map JPEG bytes ---
-    let mut gm_bytes: Option<&[u8]> = None;
-    let mut mpf_count = 0usize;
-    for s in &segments {
-        if s.marker == APP2 && s.payload.starts_with(mpf::MPF_MAGIC) {
-            if let Some(entries) = mpf::parse_mpf(&s.payload) {
-                mpf_count = entries.len();
-                for e in &entries {
-                    if e.offset != 0 && e.size >= 4 {
-                        let abs = s.file_offset + 4 + e.offset as usize;
-                        let end = abs + e.size as usize;
-                        if end <= data.len() && &data[abs..abs + 2] == b"\xFF\xD8" {
-                            gm_bytes = Some(&data[abs..end]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Fallback: Adobe GContainer style - gain map appended at end of file,
-    // length taken from XMP Container Item:Length.
-    if gm_bytes.is_none() {
-        if let Some(len) = xmp
-            .items
-            .iter()
-            .find(|i| i.semantic == "GainMap")
-            .and_then(|i| i.length)
-        {
-            let len = len as usize;
-            if len >= 4
-                && len <= data.len()
-                && &data[data.len() - len..data.len() - len + 2] == b"\xFF\xD8"
-            {
-                gm_bytes = Some(&data[data.len() - len..]);
-            }
-        }
-    }
-
-    // Ultra-HDR / ISO 21496-1 JPEGs store the full `hdrgm:*` XMP and binary
-    // ISO 21496-1 APP2 payload inside the secondary (gain-map) JPEG, while the
-    // primary JPEG typically carries only `hdrgm:Version` and the container
-    // directory. Merge the gain-map metadata on top of the primary XMP.
-    let mut alt_color_space: Option<String> = None;
-    if let Some(bytes) = gm_bytes {
-        if let Ok(gm_segments) = jpeg_segments::parse_segments(bytes) {
-            alt_color_space = colorspace::from_jpeg_segments(&gm_segments);
-            if let Some(gm_xml) = xmp::extract_xmp(&gm_segments) {
-                let gm_xmp = xmp::parse_xmp(&gm_xml);
-                xmp.hdrgm_multichannel |= gm_xmp.hdrgm_multichannel;
-                for (k, v) in gm_xmp.hdrgm {
-                    xmp.hdrgm.insert(k, v);
-                }
-                for (k, v) in gm_xmp.hdrgm_channels {
-                    xmp.hdrgm_channels.insert(k, v);
-                }
-                for (k, v) in gm_xmp.raw {
-                    if let Some(existing) = xmp.raw.iter_mut().find(|(ek, _)| ek == &k) {
-                        existing.1 = v;
-                    } else {
-                        xmp.raw.push((k, v));
-                    }
-                }
-            }
-            if let Some(gm_iso) = iso21496::find(&gm_segments) {
-                iso21496_raw = Some(gm_iso);
-            }
-        }
-    }
-
-    // Prefer XMP `hdrgm:*`; fall back to binary ISO 21496-1 Annex C.2 metadata
-    // so ISO-21496-1-only JPEGs without Adobe XMP are still supported.
-    let iso_meta = iso21496_raw
-        .as_deref()
-        .and_then(|raw| iso21496_meta::parse_annex_c2(raw).ok())
-        .map(|(m, _)| m);
-    let metadata = match GainMapMetadata::from_hdrgm_with_channels(&xmp.hdrgm, &xmp.hdrgm_channels)
-    {
-        Some(mut m) => {
-            if let Some(im) = &iso_meta {
-                m.use_base_colour_space = im.use_base_colour_space;
-                if im.multichannel {
-                    m.multichannel = true;
-                    if m.channels.is_none() {
-                        m.channels = im.channels;
-                    }
-                }
-            }
-            m.multichannel |= xmp.hdrgm_multichannel;
-            Some(m)
-        }
-        None => iso_meta,
-    };
-
-    let color_space = colorspace::from_jpeg_segments(&segments)
-        .or_else(|| exif::color_space_from_segments(&segments).map(str::to_string));
-
-    // --- EXIF orientation (applied to base image AND gain map) ---
-    let orient = exif::orientation(&segments).unwrap_or(1);
-
-    // --- decode base image (first JPEG in the file) ---
-    let base_dec = image::load_from_memory(data)
-        .map_err(|e| format!("Basis-JPEG kann nicht dekodiert werden: {e}"))?
-        .to_rgb8();
-    let base = if orient == 1 {
-        base_dec
-    } else {
-        rotate::apply_orientation(&base_dec, orient)
-    };
-
-    // --- decode gain map and resample to base size (bilinear) ---
-    let is_multichannel = metadata.as_ref().is_some_and(|m| m.multichannel);
-    let gain_map = match gm_bytes {
-        Some(bytes) => {
-            let dyn_img = image::load_from_memory(bytes)
-                .map_err(|e| format!("Gain-Map-JPEG kann nicht dekodiert werden: {e}"))?;
-            let (w, h) = base.dimensions();
-            if is_multichannel {
-                let g_dec = dyn_img.to_rgb8();
-                let g = if orient == 1 {
-                    g_dec
-                } else {
-                    rotate::apply_orientation(&g_dec, orient)
-                };
-                Some(build_gain_map_rgb(g, w, h))
-            } else {
-                let g_dec = dyn_img.to_luma8();
-                let g = if orient == 1 {
-                    g_dec
-                } else {
-                    rotate::apply_orientation(&g_dec, orient)
-                };
-                Some(build_gain_map(g, w, h))
-            }
-        }
-        None => None,
-    };
-
-    let mut raw_meta: Vec<(String, String)> = Vec::new();
-    if orient != 1 {
-        raw_meta.push((
-            "EXIF-Orientierung".into(),
-            format!(
-                "{} (wurde angewendet)",
-                exif::orientation_description(orient)
-            ),
-        ));
-    }
-    raw_meta.push(("MPF-Einträge".into(), mpf_count.to_string()));
-    raw_meta.push((
-        "ISO-21496-1 APP2".into(),
-        match &iso21496_raw {
-            Some(r) => format!("vorhanden ({} Bytes)", r.len()),
-            None => "nicht vorhanden".into(),
-        },
-    ));
-    raw_meta.extend(xmp.raw.iter().cloned());
-    for it in &xmp.items {
-        raw_meta.push((
-            format!("Container Item ({})", it.semantic),
-            format!(
-                "Mime={}, Length={}",
-                it.mime,
-                it.length
-                    .map(|l| l.to_string())
-                    .unwrap_or_else(|| "-".into())
-            ),
-        ));
-    }
-
-    Ok(LoadedImage {
-        path: path.to_path_buf(),
-        format: "JPEG".into(),
-        file_bytes: data.len(),
-        color_space,
-        alt_color_space,
-        base,
-        gain_map,
-        gain_map_bytes: gm_bytes.map(|b| b.len()),
-        metadata,
-        raw_meta,
-        iso21496_raw,
-    })
-}
-
-/// Keep the segment type import used by helpers above explicit.
-#[allow(dead_code)]
-fn _seg_type(_: &Segment) {}

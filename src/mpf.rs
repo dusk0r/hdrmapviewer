@@ -81,6 +81,33 @@ pub fn parse_mpf(payload: &[u8]) -> Option<Vec<MpfEntry>> {
     Some(entries)
 }
 
+/// Locate the first secondary JPEG (non-zero offset, starting with SOI `FF D8`)
+/// referenced by an APP2 `MPF\0` segment in `segments`.
+/// Returns `(secondary_jpeg_slice, mpf_entry_count)`.
+pub fn locate_secondary_jpeg<'a>(
+    data: &'a [u8],
+    segments: &[crate::jpeg_segments::Segment],
+) -> (Option<&'a [u8]>, usize) {
+    let mut mpf_count = 0usize;
+    for s in segments {
+        if s.marker == crate::jpeg_segments::APP2 && s.payload.starts_with(MPF_MAGIC) {
+            if let Some(entries) = parse_mpf(&s.payload) {
+                mpf_count = entries.len();
+                for e in &entries {
+                    if e.offset != 0 && e.size >= 4 {
+                        let abs = s.file_offset + 4 + e.offset as usize;
+                        let end = abs + e.size as usize;
+                        if end <= data.len() && &data[abs..abs + 2] == b"\xFF\xD8" {
+                            return (Some(&data[abs..end]), mpf_count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, mpf_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

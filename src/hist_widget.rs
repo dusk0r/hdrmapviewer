@@ -154,34 +154,6 @@ fn paint_colormap_bar(p: &egui::Painter, bar: Rect) {
     }
 }
 
-/// Horizontal color-scale legend (same colormap as the overlay modes) with a
-/// min label on the left and a max label on the right.
-pub fn color_scale_legend(ui: &mut Ui, min_label: &str, max_label: &str) {
-    let width = ui.available_width().max(220.0);
-    let bar_h = 10.0;
-    let label_h = 14.0;
-    let (rect, _resp) =
-        ui.allocate_exact_size(Vec2::new(width, bar_h + 3.0 + label_h), Sense::hover());
-    let p = ui.painter();
-    let bar = Rect::from_min_size(rect.left_top(), Vec2::new(width, bar_h));
-    paint_colormap_bar(p, bar);
-    let label_y = bar.bottom() + 3.0;
-    p.text(
-        Pos2::new(bar.left(), label_y),
-        Align2::LEFT_TOP,
-        min_label,
-        FontId::proportional(10.0),
-        Color32::GRAY,
-    );
-    p.text(
-        Pos2::new(bar.right(), label_y),
-        Align2::RIGHT_TOP,
-        max_label,
-        FontId::proportional(10.0),
-        Color32::GRAY,
-    );
-}
-
 /// Floating color-scale legend painted in the bottom-right corner of `panel_rect`
 /// on the foreground layer so it always stays visible in front of the image.
 pub fn color_scale_overlay(

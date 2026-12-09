@@ -8,36 +8,25 @@ möglichst 100 % Rust. Implementiert: **JPEG**, **AVIF**, **HEIF/HEIC**,
 
 ```
 Datei-Bytes
-  → magic-byte sniffing (JPEG FF D8 FF | ISOBMFF ftyp | JXL-Signatur)
-  → format backend  (trait HdrImageSource, s. u.)
-       ├─ base_image()      SDR-Rendition als RGB8
-       ├─ gain_map()        Option<(GrayImage, GainMapMetadata)>
-       └─ raw_metadata()    rohe Key/Value-Paare fürs Info-Panel
-  → analyse    (SDR/HDR-Luminanz-Histogramme, max. Helligkeit im Bild)
-  → render     (Modus: SDR | GainMapGray | OverlayPink | OverlayColorScale | OverlayHdrHighlight | HdrPreview)
-  → egui UI    (Bild + Info-Panel + Histogramm-Widgets + Toggles)
+  → magic-byte sniffing (`model::sniff`: JPEG FF D8 FF | ISOBMFF ftyp | JXL-Signatur)
+  → format backend (`trait FormatBackend` → `DecodedImage`: `jpeg.rs`, `avif.rs`, `heif.rs`, `jxl.rs`)
+       ├─ base              SDR-Basisbild als RGB8
+       ├─ gain_map          Option<RawGainMap> (Mono GrayImage | 3-Kanal RgbImage)
+       ├─ metadata          Option<GainMapMetadata> (1-/3-Kanal, ISO 21496-1 / AppleLinear)
+       └─ orientation       EXIF-Orientierung (zentral in `model::finalize_decoded` angewendet)
+  → HdrEvaluator (`gainmap.rs`, LUT-beschleunigt, inkl. Alternate Display P3)
+  → analyse (`analyze.rs`: SDR/HDR/Gain-Histogramme, Wide-Gamut-Anteil, CIE-1931-xy-Grid)
+  → render  (`render.rs`: 9 Ansichten inkl. HDR-Leuchten, Wide-Gamut-Leuchten, HDR vs. Wide Gamut)
+  → egui UI (`app.rs`, `hist_widget.rs`, `i18n.rs`: DE/EN/FR/IT, Desktop + WASM)
 ```
 
-Zentrales, formatunabhängiges Datenmodell:
+Zentrales, formatunabhängiges Datenmodell (`src/model.rs`, `src/gainmap.rs`):
 
 ```rust
-struct GainMapMetadata {
-    version: String,            // hdrgm:Version
-    gain_map_min: f32,          // log2(GainMapMin)
-    gain_map_max: f32,          // log2(GainMapMax)
-    gamma: f32,
-    offset_sdr: f32,
-    offset_hdr: f32,
-    hdr_capacity_min: f32,      // log2 relativ zu SDR-Weiss
-    hdr_capacity_max: f32,
-    base_rendition_is_hdr: bool,
-    weight: Option<f32>,
-}
+pub enum RawGainMap { Mono(GrayImage), Rgb(RgbImage) }
 
-trait HdrImageSource {
-    fn base_image(&self) -> Result<RgbImage>;
-    fn gain_map(&self) -> Result<Option<(GrayImage, GainMapMetadata)>>;
-    fn raw_metadata(&self) -> Vec<(String, String)>;
+pub trait FormatBackend {
+    fn decode(data: &[u8]) -> Result<DecodedImage, String>;
 }
 ```
 
@@ -59,9 +48,9 @@ Container-Struktur der Beispieldateien in `samples/ultrahdr/`:
 - **APP2 `MPF\0`**: Multi-Picture-Format-Index (TIFF-Struktur) → Offset/Länge
   des Gain-Map-JPEGs (zweites Bild im selben File).
 
-Module: `jpeg_segments.rs` (Marker-Parser), `mpf.rs`, `xmp.rs` (quick-xml),
-`decode.rs` (jpeg-decoder / image crate), dann `gainmap.rs`, `analyze.rs`,
-`render.rs`, `hist_widget.rs`, `app.rs`.
+Module: `jpeg.rs` (`JpegBackend`), `jpeg_segments.rs` (Marker-Parser), `mpf.rs` (`locate_secondary_jpeg`), `xmp.rs` (quick-xml),
+`iso21496.rs`, dann `gainmap.rs` (`HdrEvaluator`), `colorspace.rs`, `analyze.rs`,
+`render.rs`, `hist_widget.rs`, `i18n.rs`, `app.rs`.
 
 Crates: `eframe`/`egui`/`egui_extras`, `image` (Feature `jpeg`) oder direkt
 `jpeg-decoder`, `quick-xml`. Alles pure Rust. Datei-Öffnen via Drag & Drop
@@ -90,10 +79,9 @@ AVIF = ISOBMFF-Container. Eigenes Box-Parsing-Modul (`isobmff.rs`, pure Rust):
 ## 3c. Backend HEIF/HEIC (implementiert: `src/heif.rs`)
 
 - HEIF = derselbe ISOBMFF-Container wie AVIF, aber mit HEVC-Items (`hvc1` +
-  `hvcC` statt `av01` + `av1C`). Der generische Container-Parser aus
-  `avif.rs` (`parse`, `item_extent`, `prop_of`, `refs_from`, `refs_to`,
-  `auxc_urn`) wird als `pub(crate)` wiederverwendet; Sniffing über `ftyp`
-  (`heic`/`heix`/`heif`/`hevc`/`hevx`/… sowie `compatible_brands` bei `mif1`).
+  `hvcC` statt `av01` + `av1C`). Der gemeinsame Container-Parser (`IsoContainer`,
+  `parse_container`, `is_heif_brand`, `find_iso_gain_map`) lebt in `src/isobmff.rs`
+  und wird von `avif.rs` und `heif.rs` unabhängig genutzt.
 - **Dekodierung**: `heic-rs` (reines Rust, `MIT OR Apache-2.0`, zero `unsafe`,
   `no_std`-Kern → WASM-tauglich, unterstützt 4:0:0 Monochrome, 4:2:0/4:2:2/4:4:4,
   8/10-Bit und Grid-Tiles). `heic_rs::decode` dekodiert das Basisbild inkl.

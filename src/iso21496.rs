@@ -20,10 +20,6 @@ pub fn find(segments: &[Segment]) -> Option<Vec<u8>> {
     None
 }
 
-pub fn is_iso21496_urn(payload: &[u8]) -> bool {
-    payload.len() > URN.len() && &payload[..URN.len()] == URN
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

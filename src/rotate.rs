@@ -3,6 +3,21 @@
 
 use image::{GenericImageView, ImageBuffer, Pixel};
 
+/// Rotate/flip `img` according to the EXIF orientation value (1..=8), returning
+/// `img` unchanged without copying when `orientation == 1` (or invalid).
+pub fn orient_owned<P>(
+    img: ImageBuffer<P, Vec<P::Subpixel>>,
+    orientation: u16,
+) -> ImageBuffer<P, Vec<P::Subpixel>>
+where
+    P: Pixel + 'static,
+{
+    if !(2..=8).contains(&orientation) {
+        return img;
+    }
+    apply_orientation(&img, orientation)
+}
+
 /// Rotate/flip `img` according to the EXIF orientation value (1..=8).
 pub fn apply_orientation<I>(
     img: &I,

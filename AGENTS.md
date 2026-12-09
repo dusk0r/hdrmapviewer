@@ -32,13 +32,12 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
   (Raw Codestream)
 
 ## Format-Backends (Details in docs/ARCHITECTURE.md)
-- **jpeg**: APP1-XMP (`hdrgm:*`) + APP2-MPF (Gain-Map als zweites JPEG) +
+Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Result<DecodedImage, String>`); EXIF-Orientierung (`rotate::orient_owned`) und Gain-Map-Resampling (`Mono`/`Rgb`) laufen zentral in `model::finalize_decoded`.
+- **jpeg** (`src/jpeg.rs`): APP1-XMP (`hdrgm:*`) + APP2-MPF (`mpf::locate_secondary_jpeg`) +
   APP2 ISO-21496-1-Binärmetadaten + XMP `Container:Directory`
   (`Item:Semantic="GainMap"`, `Item:Length`)
-- **avif** (`src/avif.rs`, `src/isobmff.rs`, `src/iso21496_meta.rs`): ISOBMFF-Boxen;
-  Gain Map als AVIF-1.2-`tmap`-Item (`dimg`-iref auf Basis + Gain-Map-Item,
-  Metadaten im `tmap`-Body: 1 Version-Byte + ISO 21496-1 Annex C.2) oder als
-  Auxiliary Image (`auxC`-URN `urn:iso:std:iso:ts:21496:-1` + XMP). Dekodierung
+- **avif** (`src/avif.rs`, `src/isobmff.rs`, `src/iso21496_meta.rs`): gemeinsamer ISOBMFF-Parser
+  `isobmff::IsoContainer` (`find_iso_gain_map` für `tmap` + `auxC`); Dekodierung
   mit `avif-rust` (reines Rust); Gain-Map-Codestream wird dafür in einen
   minimalen Container gewrappt (`wrap_av1_codestream`).
 - **jxl** (`src/jxl.rs`): JXL-Container-Boxen (`jxlc`/`jxlp`/`jhgm`) oder Raw
@@ -46,11 +45,11 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
   mit `jxl-oxide` (reines Rust, Features `moxcms`+`image`, ohne rayon für WASM).
 - **heif** (`src/heif.rs`): HEIF/HEIC über `heic-rs` (reines Rust, `MIT OR
   Apache-2.0`, zero `unsafe`, 4:0:0 Monochrome + 4:2:0/4:2:2/4:4:4, 8/10-Bit,
-  Grid-Tiles, WASM-tauglich ohne rayon). Container-Parser wird aus `avif.rs`
-  wiederverwendet; Gain Map als ISO-`tmap`, ISO-`auxC` oder Apple HDR Gain Map
+  Grid-Tiles, WASM-tauglich ohne rayon). Nutzt `isobmff::IsoContainer` direkt
+  (keine Abhängigkeit zu `avif.rs`); Gain Map als ISO-`tmap`, ISO-`auxC` oder Apple HDR Gain Map
   (`urn:com:apple:photo:2020:aux:hdrgainmap` + XMP `HDRGainMapHeadroom` bzw.
   EXIF Apple MakerNote Tags 33/48 + BT.709-Linearkurve). Gain-Map-Items
-  (`hvc1`/`grid`) werden direkt in die Full-Range-Luma-Plane dekodiert und mit
+  (`hvc1`/`grid`) werden über das gemeinsame `decode_heif_gain_frame` dekodiert und mit
   `clap`/`irot`/`imir` ausgerichtet.
 
 ## Features
@@ -70,10 +69,11 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
   (log2-Luminanz / HDR-Achsenmaximum). SDR-Pixel bleiben unmarkiert.
   Basisbild der Overlays (Pink, beide Farbskalen) ist **Graustufen** (gedimmt),
   damit die Overlay-Farbe klar hervortritt.
-- Legende für beide Farbskala-Overlays (`hist_widget::color_scale_legend`,
-  erscheint im Info-Panel, wenn der Modus aktiv ist): Farbverlauf
-  blau→cyan→gelb→rot mit Min-/Max-Beschriftung (bei „nur über SDR-Weiss“:
-  0 = SDR-Weiss bis Achsenmax; bei „alle Pixel“: GainMin bis GainMax in log2).
+- Schwebende Legenden im Bild-Viewport (`hist_widget::color_scale_overlay`,
+  `hist_widget::hdr_gamut_legend_overlay`) sowie CIE-1931-xy-Farbdiagramm
+  (`hist_widget::cie_chromaticity_diagram`) im Info-Panel.
+- Mehrsprachige GUI (`src/i18n.rs`: DE/EN/FR/IT, Fallback EN, automatische
+  Locale-Erkennung via `sys-locale` + manueller Umschalter in der Top-Leiste).
 - Zusatz-Overlay „Farbskala (alle Pixel)“ (`ViewMode::OverlayColorScaleAll`):
   wendet den Gain auf **jeden** Pixel an (heller/dunkler um 2^log2-Gain) und
   färbt mit der Farbskala nach signiertem Gain (Metadaten-Bereich auf [0,1]).
@@ -90,10 +90,10 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
   Pixel-Fortschritt.
 
 ## Gemeinsame Pipeline (formatunabhängig)
-Datei-Bytes → Sniffing → Backend-Trait `HdrImageSource`
-(`base_image()`, `gain_map() -> Option<(GrayImage, GainMapMetadata)>`,
-`raw_metadata()`) → Analyse (SDR/HDR-Histogramme, max. Helligkeit) →
-Render-Modi (SDR, Gain-Map graustufen, Pink-Overlay, Farbskala, HDR-Vorschau).
+Datei-Bytes → Sniffing (`model::sniff`) → Backend-Trait `FormatBackend` (`jpeg`, `avif`, `heif`, `jxl`) →
+`model::finalize_decoded` (EXIF-Orientierung + Gain-Map-Resampling) → `gainmap::HdrEvaluator` →
+Analyse (SDR/HDR/Gain-Histogramme, Wide-Gamut-Anteil, CIE-xy-Grid) →
+Render-Modi (SDR, HDR-Vorschau, Gain-Map, Pink, Farbskalen, HDR-Leuchten, Wide-Gamut-Leuchten, HDR vs. Wide Gamut).
 
 ## Build & Test
 - `cargo run --release` – GUI-App starten (egui/eframe; Release wegen 4000-px-Analyse)

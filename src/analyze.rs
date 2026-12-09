@@ -1,13 +1,8 @@
 //! Analysis of a loaded image: SDR and HDR luminance histograms and the
 //! maximum brightness occurring in the image (format-independent).
 
-use crate::colorspace::{
-    mat3_mul, rgb_to_cie_xy, wide_gamut_excess, ColorPrimaries, GainColorSpace, P3_LUMA, SRGB_LUMA,
-    SRGB_TO_P3,
-};
-use crate::gainmap::{
-    apply_gain_linear, apply_gain_rgb, nits, srgb_to_linear, srgb_to_linear_lut, GainMapMetadata,
-};
+use crate::colorspace::{rgb_to_cie_xy, wide_gamut_excess, ColorPrimaries, SRGB_LUMA};
+use crate::gainmap::{eval_single_pixel, nits, srgb_to_linear, GainMapMetadata, HdrEvaluator};
 use crate::model::LoadedImage;
 
 pub use crate::gainmap::SDR_WHITE_NITS;
@@ -99,17 +94,12 @@ impl Analysis {
 pub fn analyze(img: &LoadedImage) -> Analysis {
     let (w, h) = img.base.dimensions();
     let n = (w * h) as usize;
-    let meta = img.metadata.clone().unwrap_or_default();
-    let gain_lut = meta.gain_lut();
-    let gain_luts_rgb = meta.gain_luts_rgb();
-    let gain_cs = img.gain_color_space();
+    let eval = HdrEvaluator::new(img);
     let hdr_primaries = img.hdr_primaries();
-    let has_offsets = meta.offset_sdr.abs() > 1e-6 || meta.offset_hdr.abs() > 1e-6;
-    let lin_lut = srgb_to_linear_lut();
 
     // Axis starts at (near) black: log2 linear luminance of the darkest
     // non-zero sRGB value (pure black is clamped into bin 0).
-    let lo = lin_lut[1].log2().min(0.0);
+    let lo = eval.lin_lut()[1].log2().min(0.0);
 
     let mut a = Analysis {
         sdr_hist: [0; HIST_BINS],
@@ -140,99 +130,38 @@ pub fn analyze(img: &LoadedImage) -> Analysis {
         return a;
     }
 
-    let gm = img.gain_map.as_ref();
     let px = img.base.as_raw();
     let mut log2_lums: Vec<f32> = Vec::with_capacity(n);
     for i in 0..n {
-        let r = px[i * 3];
-        let g = px[i * 3 + 1];
-        let b = px[i * 3 + 2];
+        let rgb = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
         // sRGB luminance (gamma domain, 8 bit) for the SDR histogram
-        let luma8 = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as usize;
+        let luma8 = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
+            .round() as usize;
         a.sdr_hist[luma8.min(255)] += 1;
 
-        let sdr_lin = [
-            lin_lut[r as usize],
-            lin_lut[g as usize],
-            lin_lut[b as usize],
-        ];
-        let (log2_gain, hdr_lin_lum, hdr_rgb_gamut) = match gm {
-            Some(gm_ref) => {
-                let s = ((gm_ref.samples[i].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-                a.gain_hist[s] += 1;
-                let s8 = s as u8;
-                a.gain_sample_min = a.gain_sample_min.min(s8);
-                a.gain_sample_max = a.gain_sample_max.max(s8);
+        let hp = eval.eval_pixel(i, rgb);
+        if let Some(s8) = hp.gain_sample {
+            a.gain_hist[s8 as usize] += 1;
+            a.gain_sample_min = a.gain_sample_min.min(s8);
+            a.gain_sample_max = a.gain_sample_max.max(s8);
+        }
+        a.min_log2_gain = a.min_log2_gain.min(hp.eff_log2_gain);
+        a.max_log2_gain = a.max_log2_gain.max(hp.eff_log2_gain);
+        a.mean_log2_gain_sum += hp.eff_log2_gain as f64;
 
-                if let Some(rgb_gm) = &gm_ref.rgb_samples {
-                    let sr = ((rgb_gm[i][0].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-                    let sg = ((rgb_gm[i][1].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-                    let sb = ((rgb_gm[i][2].clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
-                    let lg = [
-                        gain_luts_rgb[0][sr],
-                        gain_luts_rgb[1][sg],
-                        gain_luts_rgb[2][sb],
-                    ];
-                    let (hdr_rgb, hdr_lum) = match gain_cs {
-                        GainColorSpace::AlternateDisplayP3 => {
-                            let base_p3 = mat3_mul(&SRGB_TO_P3, sdr_lin).map(|v| v.max(0.0));
-                            let hdr_p3 = apply_gain_rgb(base_p3, lg, &meta).map(|v| v.max(0.0));
-                            let lum = (P3_LUMA[0] * hdr_p3[0]
-                                + P3_LUMA[1] * hdr_p3[1]
-                                + P3_LUMA[2] * hdr_p3[2])
-                                .max(1e-9);
-                            (hdr_p3, lum)
-                        }
-                        GainColorSpace::Base => {
-                            let hdr_rgb = apply_gain_rgb(sdr_lin, lg, &meta).map(|v| v.max(0.0));
-                            let lum = (SRGB_LUMA[0] * hdr_rgb[0]
-                                + SRGB_LUMA[1] * hdr_rgb[1]
-                                + SRGB_LUMA[2] * hdr_rgb[2])
-                                .max(1e-9);
-                            (hdr_rgb, lum)
-                        }
-                    };
-                    let eff_lg = SRGB_LUMA[0] * lg[0] + SRGB_LUMA[1] * lg[1] + SRGB_LUMA[2] * lg[2];
-                    (eff_lg, hdr_lum, hdr_rgb)
-                } else {
-                    let lg = gain_lut[s];
-                    let sdr_lin_lum = SRGB_LUMA[0] * sdr_lin[0]
-                        + SRGB_LUMA[1] * sdr_lin[1]
-                        + SRGB_LUMA[2] * sdr_lin[2];
-                    let hdr_lum = apply_gain_linear(sdr_lin_lum, lg, &meta).max(1e-9);
-                    let hdr_rgb = if has_offsets {
-                        sdr_lin.map(|c| apply_gain_linear(c, lg, &meta).max(0.0))
-                    } else {
-                        sdr_lin
-                    };
-                    (lg, hdr_lum, hdr_rgb)
-                }
-            }
-            None => {
-                let sdr_lin_lum = SRGB_LUMA[0] * sdr_lin[0]
-                    + SRGB_LUMA[1] * sdr_lin[1]
-                    + SRGB_LUMA[2] * sdr_lin[2];
-                let hdr_lum = apply_gain_linear(sdr_lin_lum, 0.0, &meta).max(1e-9);
-                (0.0, hdr_lum, sdr_lin)
-            }
-        };
-        a.min_log2_gain = a.min_log2_gain.min(log2_gain);
-        a.max_log2_gain = a.max_log2_gain.max(log2_gain);
-        a.mean_log2_gain_sum += log2_gain as f64;
-
-        let log2_lum = hdr_lin_lum.log2();
+        let log2_lum = hp.hdr_lin_lum.log2();
         let is_hdr = log2_lum > HDR_EPS_LOG2;
         if is_hdr {
             a.hdr_pixel_count += 1;
         }
-        let is_wg = wide_gamut_excess(hdr_rgb_gamut, hdr_primaries) > 0.0;
+        let is_wg = wide_gamut_excess(hp.hdr_primaries_rgb, hdr_primaries) > 0.0;
         if is_wg {
             a.wide_gamut_pixel_count += 1;
             if is_hdr {
                 a.hdr_and_wide_gamut_count += 1;
             }
         }
-        if let Some([cx, cy]) = rgb_to_cie_xy(hdr_rgb_gamut, hdr_primaries) {
+        if let Some([cx, cy]) = rgb_to_cie_xy(hp.hdr_primaries_rgb, hdr_primaries) {
             let gx = ((cx / CIE_X_MAX) * (CIE_GRID_SIZE - 1) as f32).round() as isize;
             let gy = ((cy / CIE_Y_MAX) * (CIE_GRID_SIZE - 1) as f32).round() as isize;
             if (0..CIE_GRID_SIZE as isize).contains(&gx)
@@ -318,9 +247,6 @@ pub fn pixel_info(img: &LoadedImage, x: u32, y: u32) -> Option<PixelInfo> {
     let i = (y as usize) * (w as usize) + x as usize;
     let px = img.base.as_raw();
     let rgb = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
-    let meta = img.metadata.as_ref();
-    let default_meta = GainMapMetadata::default();
-    let eff_meta = meta.unwrap_or(&default_meta);
     let sdr_lin = [
         srgb_to_linear(rgb[0] as f32 / 255.0),
         srgb_to_linear(rgb[1] as f32 / 255.0),
@@ -333,71 +259,19 @@ pub fn pixel_info(img: &LoadedImage, x: u32, y: u32) -> Option<PixelInfo> {
 
     let base_primaries = img.base_primaries();
     let hdr_primaries = img.hdr_primaries();
-    let (gain_sample, gain_sample_rgb, log2_gain, log2_gain_rgb, hdr_lin_lum, hdr_rgb_gamut) =
-        match (&img.gain_map, meta) {
-            (Some(g), Some(m)) => {
-                let s8 = (g.samples[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                if let Some(rgb_gm) = &g.rgb_samples {
-                    let s_rgb = [
-                        (rgb_gm[i][0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (rgb_gm[i][1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (rgb_gm[i][2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ];
-                    let lg = [
-                        m.log2_gain_channel(0, s_rgb[0] as f32 / 255.0),
-                        m.log2_gain_channel(1, s_rgb[1] as f32 / 255.0),
-                        m.log2_gain_channel(2, s_rgb[2] as f32 / 255.0),
-                    ];
-                    let (hdr_rgb, hdr_lum) = match img.gain_color_space() {
-                        GainColorSpace::AlternateDisplayP3 => {
-                            let base_p3 = mat3_mul(&SRGB_TO_P3, sdr_lin).map(|v| v.max(0.0));
-                            let hdr_p3 = apply_gain_rgb(base_p3, lg, m).map(|v| v.max(0.0));
-                            let lum = (P3_LUMA[0] * hdr_p3[0]
-                                + P3_LUMA[1] * hdr_p3[1]
-                                + P3_LUMA[2] * hdr_p3[2])
-                                .max(1e-9);
-                            (hdr_p3, lum)
-                        }
-                        GainColorSpace::Base => {
-                            let hdr_rgb = apply_gain_rgb(sdr_lin, lg, m).map(|v| v.max(0.0));
-                            let lum = (SRGB_LUMA[0] * hdr_rgb[0]
-                                + SRGB_LUMA[1] * hdr_rgb[1]
-                                + SRGB_LUMA[2] * hdr_rgb[2])
-                                .max(1e-9);
-                            (hdr_rgb, lum)
-                        }
-                    };
-                    let eff_lg = SRGB_LUMA[0] * lg[0] + SRGB_LUMA[1] * lg[1] + SRGB_LUMA[2] * lg[2];
-                    (Some(s8), Some(s_rgb), eff_lg, Some(lg), hdr_lum, hdr_rgb)
-                } else {
-                    let lg = m.log2_gain(s8 as f32 / 255.0);
-                    let hdr_lum = apply_gain_linear(sdr_lin_lum, lg, m).max(1e-9);
-                    let hdr_rgb = sdr_lin.map(|c| apply_gain_linear(c, lg, m).max(0.0));
-                    (Some(s8), None, lg, None, hdr_lum, hdr_rgb)
-                }
-            }
-            (Some(g), None) => {
-                let s8 = (g.samples[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let hdr_lum = apply_gain_linear(sdr_lin_lum, 0.0, eff_meta).max(1e-9);
-                (Some(s8), None, 0.0, None, hdr_lum, sdr_lin)
-            }
-            (None, _) => {
-                let hdr_lum = apply_gain_linear(sdr_lin_lum, 0.0, eff_meta).max(1e-9);
-                (None, None, 0.0, None, hdr_lum, sdr_lin)
-            }
-        };
-    let hdr_log2_lum = hdr_lin_lum.log2();
+    let hp = eval_single_pixel(img, i, rgb);
+    let hdr_log2_lum = hp.hdr_lin_lum.log2();
     let sdr_log2_lum = sdr_lin_lum.max(1e-9).log2();
-    let excess = wide_gamut_excess(hdr_rgb_gamut, hdr_primaries);
+    let excess = wide_gamut_excess(hp.hdr_primaries_rgb, hdr_primaries);
     Some(PixelInfo {
         x,
         y,
         sdr_rgb: rgb,
         sdr_luma8,
-        gain_sample,
-        gain_sample_rgb,
-        log2_gain,
-        log2_gain_rgb,
+        gain_sample: hp.gain_sample,
+        gain_sample_rgb: hp.gain_sample_rgb,
+        log2_gain: hp.eff_log2_gain,
+        log2_gain_rgb: hp.log2_gain_rgb,
         hdr_log2_lum,
         hdr_nits: nits(hdr_log2_lum),
         is_over_sdr: hdr_log2_lum > HDR_EPS_LOG2,
@@ -405,7 +279,7 @@ pub fn pixel_info(img: &LoadedImage, x: u32, y: u32) -> Option<PixelInfo> {
         is_wide_gamut: excess > 0.0,
         gamut_primaries: hdr_primaries,
         base_cie_xy: rgb_to_cie_xy(sdr_lin, base_primaries),
-        hdr_cie_xy: rgb_to_cie_xy(hdr_rgb_gamut, hdr_primaries),
+        hdr_cie_xy: rgb_to_cie_xy(hp.hdr_primaries_rgb, hdr_primaries),
         sdr_log2_lum,
         sdr_nits: nits(sdr_log2_lum),
     })

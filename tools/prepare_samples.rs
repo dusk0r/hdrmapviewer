@@ -8,13 +8,13 @@
 //!
 //! Usage: `cargo run --bin prepare_samples`
 
-use hdrmapviewer::colorspace::ICC_MAGIC;
+use hdrmapviewer::colorspace::{mat3_mul, ICC_MAGIC, P3_TO_SRGB, SRGB_TO_P3};
 use hdrmapviewer::gainmap::{linear_to_srgb, srgb_to_linear};
 use hdrmapviewer::iso21496::URN as ISO21496_URN;
 use hdrmapviewer::jpeg_segments::{self, APP1, APP2};
 use hdrmapviewer::mpf::MPF_MAGIC;
 use hdrmapviewer::xmp::XMP_HEADER;
-use hdrmapviewer::{avif, exif, heif, iso21496_meta, isobmff, jxl, model, mpf};
+use hdrmapviewer::{exif, heif, iso21496_meta, isobmff, jxl, model, mpf};
 use image::imageops::{self, FilterType};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,29 +51,6 @@ fn minimal_exif_srgb() -> Vec<u8> {
     p.extend_from_slice(&0u16.to_le_bytes());
     p.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
     p
-}
-
-/// Display P3 (D65) linear -> sRGB linear 3x3 matrix.
-const P3_TO_SRGB: [[f32; 3]; 3] = [
-    [1.224_940_2, -0.224_940_18, 0.0],
-    [-0.042_056_95, 1.042_056_9, 0.0],
-    [-0.019_637_55, -0.078_636_05, 1.098_273_6],
-];
-
-/// sRGB linear -> Display P3 (D65) linear 3x3 matrix (inverse of `P3_TO_SRGB`).
-const SRGB_TO_P3: [[f32; 3]; 3] = [
-    [0.822_462, 0.177_538, 0.0],
-    [0.033_194_2, 0.966_805_8, 0.0],
-    [0.017_082_6, 0.072_397_4, 0.910_52],
-];
-
-#[inline]
-fn mat3_mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
 }
 
 /// Measure what fraction (0..100%) of pixels in a Display-P3 image lie outside
@@ -591,23 +568,7 @@ fn sanitize_ultrahdr_jpeg(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let orient = exif::orientation(&segs).unwrap_or(1);
 
     // Locate gain-map JPEG via MPF
-    let mut gm_slice: Option<&[u8]> = None;
-    for s in &segs {
-        if s.marker == APP2 && s.payload.starts_with(MPF_MAGIC) {
-            if let Some(entries) = mpf::parse_mpf(&s.payload) {
-                for e in entries {
-                    if e.offset != 0 && e.size >= 4 {
-                        let abs = s.file_offset + 4 + e.offset as usize;
-                        let end = abs + e.size as usize;
-                        if end <= data.len() && &data[abs..abs + 2] == b"\xFF\xD8" {
-                            gm_slice = Some(&data[abs..end]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (gm_slice, _) = mpf::locate_secondary_jpeg(data, &segs);
     let gm_raw = gm_slice.ok_or("Gain-Map-JPEG im MPF nicht gefunden")?;
 
     // Clean gain-map JPEG: keep only XMP, ISO 21496-1 APP2, and lossless body
@@ -1125,6 +1086,192 @@ fn build_jxl_bundle(
     out
 }
 
+/// Build a synthetic Ultra-HDR AVIF (`tmap`) from two plain still AVIF files (base + gain map).
+fn build_synthetic_ultrahdr_avif(base_avif: &[u8], gm_avif: &[u8]) -> Result<Vec<u8>, String> {
+    let bc = isobmff::parse_container(base_avif)?;
+    let gc = isobmff::parse_container(gm_avif)?;
+    let base_cs = bc
+        .item_extent(base_avif, bc.base_id)
+        .ok_or("Basis-Codestream nicht gefunden")?;
+    let gm_id = gc.base_id;
+    let gm_cs = gc
+        .item_extent(gm_avif, gm_id)
+        .ok_or("Gain-Map-Codestream nicht gefunden")?;
+    let (gw, gh) = gc
+        .prop_of(gm_id, b"ispe")
+        .and_then(|p| Some((p.u32be(4)?, p.u32be(8)?)))
+        .unwrap_or((0, 0));
+    let (bw, bh) = bc
+        .prop_of(bc.base_id, b"ispe")
+        .and_then(|p| Some((p.u32be(4)?, p.u32be(8)?)))
+        .unwrap_or((0, 0));
+
+    let mut tmap_body = vec![0u8];
+    tmap_body.extend_from_slice(&iso21496_meta::write_annex_c2_mono(
+        0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0,
+    ));
+
+    let mk = |t: &[u8; 4], p: &[u8]| isobmff::make_box(t, p);
+    let ftyp = mk(b"ftyp", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(b"avif");
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(b"avif");
+        p.extend_from_slice(b"avis");
+        p
+    });
+    let hdlr = mk(b"hdlr", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(b"pict");
+        p.extend_from_slice(&[0; 12]);
+        p
+    });
+    let pitm = mk(b"pitm", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p
+    });
+    let infe = |id: u16, ty: &[u8; 4]| {
+        mk(b"infe", &{
+            let mut p = Vec::new();
+            p.extend_from_slice(&[2, 0, 0, 0]);
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(ty);
+            p.push(0);
+            p
+        })
+    };
+    let iinf = mk(b"iinf", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p.extend_from_slice(&infe(1, b"av01"));
+        p.extend_from_slice(&infe(2, b"tmap"));
+        p.extend_from_slice(&infe(3, b"av01"));
+        p
+    });
+    let ispe = |w: u32, h: u32| {
+        mk(b"ispe", &{
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(&w.to_be_bytes());
+            p.extend_from_slice(&h.to_be_bytes());
+            p
+        })
+    };
+    let pixi_rgb = mk(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]);
+    let pixi_gray = mk(b"pixi", &[0, 0, 0, 0, 1, 12]);
+    let av1c_base = bc
+        .ipco
+        .iter()
+        .find(|p| &p.boxtype == b"av1C")
+        .map(|p| mk(b"av1C", &p.payload))
+        .unwrap_or_default();
+    let av1c_gm = gc
+        .ipco
+        .iter()
+        .find(|p| &p.boxtype == b"av1C")
+        .map(|p| mk(b"av1C", &p.payload))
+        .unwrap_or_default();
+    let mut ipco_payload = ispe(bw, bh);
+    ipco_payload.extend_from_slice(&pixi_rgb);
+    ipco_payload.extend_from_slice(&av1c_base);
+    ipco_payload.extend_from_slice(&ispe(gw, gh));
+    ipco_payload.extend_from_slice(&pixi_gray);
+    ipco_payload.extend_from_slice(&av1c_gm);
+    let ipco = mk(b"ipco", &ipco_payload);
+    let ipma = mk(b"ipma", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&3u32.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.push(3);
+        p.push(1);
+        p.push(2);
+        p.push(3);
+        p.extend_from_slice(&2u16.to_be_bytes());
+        p.push(0);
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p.push(3);
+        p.push(4);
+        p.push(5);
+        p.push(6);
+        p
+    });
+    let iprp = mk(b"iprp", &{
+        let mut p = ipco;
+        p.extend_from_slice(&ipma);
+        p
+    });
+    let dimg = mk(b"dimg", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&2u16.to_be_bytes());
+        p.extend_from_slice(&2u16.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p
+    });
+    let iref = mk(b"iref", &{
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&dimg);
+        p
+    });
+    let mk_iloc = |base_off: u32, gm_off: u32, tmap_off: u32| {
+        mk(b"iloc", &{
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.push(0x44);
+            p.push(0x00);
+            p.extend_from_slice(&3u16.to_be_bytes());
+            for (id, off, len) in [
+                (1u16, base_off, base_cs.len() as u32),
+                (2, tmap_off, tmap_body.len() as u32),
+                (3, gm_off, gm_cs.len() as u32),
+            ] {
+                p.extend_from_slice(&id.to_be_bytes());
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&1u16.to_be_bytes());
+                p.extend_from_slice(&off.to_be_bytes());
+                p.extend_from_slice(&len.to_be_bytes());
+            }
+            p
+        })
+    };
+    let mk_meta = |iloc: &[u8]| {
+        mk(b"meta", &{
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(&hdlr);
+            p.extend_from_slice(&pitm);
+            p.extend_from_slice(&iinf);
+            p.extend_from_slice(&iprp);
+            p.extend_from_slice(&iref);
+            p.extend_from_slice(iloc);
+            p
+        })
+    };
+    let probe_meta = mk_meta(&mk_iloc(0, 0, 0));
+    let mdat_data_start = (ftyp.len() + probe_meta.len() + 8) as u32;
+    let base_off = mdat_data_start;
+    let gm_off = base_off + base_cs.len() as u32;
+    let tmap_off = gm_off + gm_cs.len() as u32;
+    let iloc = mk_iloc(base_off, gm_off, tmap_off);
+    let meta = mk_meta(&iloc);
+    let mut mdat_payload = base_cs;
+    mdat_payload.extend_from_slice(&gm_cs);
+    mdat_payload.extend_from_slice(&tmap_body);
+    let mdat = mk(b"mdat", &mdat_payload);
+
+    let mut out = ftyp;
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&mdat);
+    Ok(out)
+}
+
 /// Build a plain SDR JXL container (`jxlc` only).
 fn build_jxl_sdr(base_cs: &[u8]) -> Vec<u8> {
     let mut out = jxl::JXL_SIG.to_vec();
@@ -1191,23 +1338,7 @@ fn redact_ultrahdr_jpeg(data: &[u8], rects: &[[u32; 4]]) -> Result<(Vec<u8>, Vec
     let segs = jpeg_segments::parse_segments(data)?;
     let orient = exif::orientation(&segs).unwrap_or(1);
 
-    let mut gm_slice: Option<&[u8]> = None;
-    for s in &segs {
-        if s.marker == APP2 && s.payload.starts_with(MPF_MAGIC) {
-            if let Some(entries) = mpf::parse_mpf(&s.payload) {
-                for e in entries {
-                    if e.offset != 0 && e.size >= 4 {
-                        let abs = s.file_offset + 4 + e.offset as usize;
-                        let end = abs + e.size as usize;
-                        if end <= data.len() && &data[abs..abs + 2] == b"\xFF\xD8" {
-                            gm_slice = Some(&data[abs..end]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (gm_slice, _) = mpf::locate_secondary_jpeg(data, &segs);
     let gm_raw = gm_slice.ok_or("Gain-Map-JPEG im MPF nicht gefunden")?;
 
     let mut icc_payloads: Vec<Vec<u8>> = Vec::new();
@@ -1505,8 +1636,8 @@ fn main() {
     let avif_base = fs::read(&avif_base_p).expect("read avif base");
     let avif_gm = fs::read(&avif_gm_p).expect("read avif gm");
     fs::write("samples/avif/sample_sdr.avif", &avif_base).expect("write sample_sdr.avif");
-    let avif_uhdr = avif::build_synthetic_ultrahdr_avif(&avif_base, &avif_gm)
-        .expect("build sample_ultrahdr.avif");
+    let avif_uhdr =
+        build_synthetic_ultrahdr_avif(&avif_base, &avif_gm).expect("build sample_ultrahdr.avif");
     fs::write("samples/avif/sample_ultrahdr.avif", &avif_uhdr).expect("write sample_ultrahdr.avif");
     println!(
         "erzeugt AVIF: sample_sdr.avif ({} B), sample_ultrahdr.avif ({} B)",

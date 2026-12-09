@@ -5,13 +5,20 @@
 use crate::colorspace;
 use crate::gainmap::GainMapMetadata;
 use crate::iso21496_meta;
-use crate::model::{self, GainMap, LoadedImage};
+use crate::model::{DecodedImage, FormatBackend, RawGainMap};
 use image::{GrayImage, RgbImage};
 use std::io::Cursor;
-use std::path::Path;
 
 pub const JXL_SIG: &[u8; 12] = b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A";
 pub const JXL_CODESTREAM_MAGIC: &[u8] = &[0xFF, 0x0A];
+
+pub struct JxlBackend;
+
+impl FormatBackend for JxlBackend {
+    fn decode(data: &[u8]) -> Result<DecodedImage, String> {
+        decode_jxl(data)
+    }
+}
 
 /// Decode a JXL codestream to RGB8 via jxl-oxide (pure Rust).
 fn decode_jxl_rgb(cs: &[u8]) -> Result<RgbImage, String> {
@@ -158,8 +165,7 @@ fn parse_jhgm_bundle(jhgm: &[u8]) -> Result<(GainMapMetadata, &[u8]), String> {
     Ok((meta, &jhgm[gm_start..]))
 }
 
-/// Load a JXL file (container or raw codestream) into the common model.
-pub fn load_jxl(path: &Path, data: &[u8]) -> Result<LoadedImage, String> {
+fn decode_jxl(data: &[u8]) -> Result<DecodedImage, String> {
     let (base_cs, jhgm) = if data.len() >= 2 && &data[0..2] == JXL_CODESTREAM_MAGIC {
         (data.to_vec(), None)
     } else {
@@ -171,7 +177,7 @@ pub fn load_jxl(path: &Path, data: &[u8]) -> Result<LoadedImage, String> {
     let color_space = jxl_color_space(&base_cs);
 
     let mut metadata: Option<GainMapMetadata> = None;
-    let mut gain_map: Option<GainMap> = None;
+    let mut gain_map: Option<RawGainMap> = None;
     let mut gm_bytes_len: Option<usize> = None;
     if let Some(jhgm) = jhgm {
         // Prefer the official libjxl `JxlGainMapBundle` layout; fall back to
@@ -188,17 +194,12 @@ pub fn load_jxl(path: &Path, data: &[u8]) -> Result<LoadedImage, String> {
             gm_bytes_len = Some(gm_cs.len()); // compressed codestream size inside jhgm
             if is_multichannel {
                 match decode_jxl_rgb(gm_cs) {
-                    Ok(rgb) => {
-                        gain_map =
-                            Some(model::build_gain_map_rgb(rgb, base.width(), base.height()));
-                    }
+                    Ok(rgb) => gain_map = Some(RawGainMap::Rgb(rgb)),
                     Err(e) => eprintln!("Warnung: JXL-Gain-Map-Dekode fehlgeschlagen: {e}"),
                 }
             } else {
                 match decode_jxl_gray(gm_cs) {
-                    Ok(g) => {
-                        gain_map = Some(model::build_gain_map(g, base.width(), base.height()));
-                    }
+                    Ok(g) => gain_map = Some(RawGainMap::Mono(g)),
                     Err(e) => eprintln!("Warnung: JXL-Gain-Map-Dekode fehlgeschlagen: {e}"),
                 }
             }
@@ -218,24 +219,24 @@ pub fn load_jxl(path: &Path, data: &[u8]) -> Result<LoadedImage, String> {
         ));
     }
 
-    Ok(LoadedImage {
-        path: path.to_path_buf(),
-        format: "JPEG XL".into(),
-        file_bytes: data.len(),
-        color_space,
-        alt_color_space: None,
+    Ok(DecodedImage {
+        format_name: "JPEG XL",
         base,
         gain_map,
         gain_map_bytes: gm_bytes_len,
         metadata,
+        color_space,
+        alt_color_space: None,
         raw_meta,
         iso21496_raw: None,
+        orientation: 1,
     })
 }
 
 /// Build a synthetic Ultra-HDR JXL container from two raw codestreams
-/// (base + gain map) — used by tests/demo.
-pub fn build_synthetic_ultrahdr_jxl(base_cs: &[u8], gm_cs: &[u8]) -> Vec<u8> {
+/// (used by unit tests).
+#[cfg(test)]
+fn build_synthetic_ultrahdr_jxl(base_cs: &[u8], gm_cs: &[u8]) -> Vec<u8> {
     let mut jhgm = iso21496_meta::write_annex_c2_mono(0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0);
     jhgm.extend_from_slice(gm_cs);
     let mkbox = |t: &[u8; 4], p: &[u8]| {
