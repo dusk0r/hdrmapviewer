@@ -1,8 +1,8 @@
 //! Analysis of a loaded image: SDR and HDR luminance histograms and the
 //! maximum brightness occurring in the image (format-independent).
 
-use crate::colorspace::{rgb_to_cie_xy, wide_gamut_excess, ColorPrimaries, SRGB_LUMA};
-use crate::gainmap::{eval_single_pixel, nits, srgb_to_linear, GainMapMetadata, HdrEvaluator};
+use crate::colorspace::{rgb_to_cie_xy, wide_gamut_excess, ColorPrimaries};
+use crate::gainmap::{eval_single_pixel, nits, GainMapMetadata, HdrEvaluator};
 use crate::model::LoadedImage;
 
 pub use crate::gainmap::SDR_WHITE_NITS;
@@ -247,18 +247,22 @@ pub fn pixel_info(img: &LoadedImage, x: u32, y: u32) -> Option<PixelInfo> {
     let i = (y as usize) * (w as usize) + x as usize;
     let px = img.base.as_raw();
     let rgb = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
-    let sdr_lin = [
-        srgb_to_linear(rgb[0] as f32 / 255.0),
-        srgb_to_linear(rgb[1] as f32 / 255.0),
-        srgb_to_linear(rgb[2] as f32 / 255.0),
-    ];
-    let sdr_lin_lum =
-        SRGB_LUMA[0] * sdr_lin[0] + SRGB_LUMA[1] * sdr_lin[1] + SRGB_LUMA[2] * sdr_lin[2];
-    let sdr_luma8 =
-        (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32).round() as u32;
-
     let base_primaries = img.base_primaries();
     let hdr_primaries = img.hdr_primaries();
+    let tf = base_primaries.transfer();
+    let base_luma = base_primaries.luma_weights();
+    let sdr_lin = [
+        tf.to_linear(rgb[0] as f32 / 255.0),
+        tf.to_linear(rgb[1] as f32 / 255.0),
+        tf.to_linear(rgb[2] as f32 / 255.0),
+    ];
+    let sdr_lin_lum =
+        base_luma[0] * sdr_lin[0] + base_luma[1] * sdr_lin[1] + base_luma[2] * sdr_lin[2];
+    let sdr_luma8 = (base_luma[0] * rgb[0] as f32
+        + base_luma[1] * rgb[1] as f32
+        + base_luma[2] * rgb[2] as f32)
+        .round() as u32;
+
     let hp = eval_single_pixel(img, i, rgb);
     let hdr_log2_lum = hp.hdr_lin_lum.log2();
     let sdr_log2_lum = sdr_lin_lum.max(1e-9).log2();

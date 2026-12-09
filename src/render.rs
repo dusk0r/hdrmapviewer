@@ -1,7 +1,7 @@
 //! Rendering of the different view modes into an RGBA image (pure Rust,
 //! image crate only; the GUI converts it to an egui texture).
 
-use crate::colorspace::{wide_gamut_excess, SRGB_LUMA};
+use crate::colorspace::{wide_gamut_excess, ColorPrimaries, SRGB_LUMA};
 use crate::gainmap::{linear_to_srgb, srgb_to_linear, HdrEvaluator};
 use crate::model::LoadedImage;
 use image::{Rgba, RgbaImage};
@@ -110,6 +110,8 @@ pub fn render_with_progress(
     let n = (w * h) as usize;
     let mut out = RgbaImage::new(w, h);
     let eval = HdrEvaluator::new(img);
+    let base_primaries = img.base_primaries();
+    let base_luma = base_primaries.luma_weights();
     let hdr_primaries = img.hdr_primaries();
     let (gmin_all, gmax_all) = eval.meta().gain_range_all();
     let lin_lut = eval.lin_lut();
@@ -126,7 +128,24 @@ pub fn render_with_progress(
         let b = px[i * 3 + 2];
         let rgb = [r, g, b];
         let p = match mode {
-            ViewMode::Sdr => [r, g, b, 255],
+            ViewMode::Sdr => {
+                if base_primaries == ColorPrimaries::Srgb {
+                    [r, g, b, 255]
+                } else {
+                    let lin = [
+                        lin_lut[r as usize],
+                        lin_lut[g as usize],
+                        lin_lut[b as usize],
+                    ];
+                    let srgb = base_primaries.to_srgb_linear(lin);
+                    [
+                        (linear_to_srgb(srgb[0].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                        (linear_to_srgb(srgb[1].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                        (linear_to_srgb(srgb[2].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                        255,
+                    ]
+                }
+            }
             ViewMode::GainMapGray => match gm {
                 Some(m) => {
                     if let Some(rgb_gm) = &m.rgb_samples {
@@ -208,9 +227,9 @@ pub fn render_with_progress(
                 // and pop only HDR pixels (> SDR white) in full natural color, mapped
                 // perceptually across the upper display brightness range.
                 let hp = eval.eval_pixel(i, rgb);
-                let sdr_lin_lum = SRGB_LUMA[0] * lin_lut[r as usize]
-                    + SRGB_LUMA[1] * lin_lut[g as usize]
-                    + SRGB_LUMA[2] * lin_lut[b as usize];
+                let sdr_lin_lum = base_luma[0] * lin_lut[r as usize]
+                    + base_luma[1] * lin_lut[g as usize]
+                    + base_luma[2] * lin_lut[b as usize];
                 let l2 = hp.hdr_lin_lum.log2();
                 if l2 <= HDR_EPS_LOG2 {
                     let gray =
@@ -251,9 +270,9 @@ pub fn render_with_progress(
                 let hp = eval.eval_pixel(i, rgb);
                 let excess = wide_gamut_excess(hp.hdr_primaries_rgb, hdr_primaries);
                 if excess <= 0.0 {
-                    let sdr_lin_lum = SRGB_LUMA[0] * lin_lut[r as usize]
-                        + SRGB_LUMA[1] * lin_lut[g as usize]
-                        + SRGB_LUMA[2] * lin_lut[b as usize];
+                    let sdr_lin_lum = base_luma[0] * lin_lut[r as usize]
+                        + base_luma[1] * lin_lut[g as usize]
+                        + base_luma[2] * lin_lut[b as usize];
                     let gray =
                         (linear_to_srgb(sdr_lin_lum.clamp(0.0, 1.0)) * 255.0 * SDR_MONO_DIM) as u8;
                     [gray, gray, gray, 255]
@@ -623,5 +642,32 @@ mod tests {
             p3[0] > p3[1] + 60 && p3[2] > p3[1] + 40,
             "HDR+WG magenta: {p3:?}"
         );
+    }
+
+    #[test]
+    fn sdr_view_color_manages_prophoto_rgb() {
+        let base = RgbImage::from_pixel(1, 1, Rgb([128, 128, 128]));
+        let img = LoadedImage {
+            path: "t".into(),
+            format: "JPEG".into(),
+            file_bytes: 0,
+            color_space: Some("ProPhoto RGB (ICC)".into()),
+            alt_color_space: None,
+            base,
+            gain_map: None,
+            gain_map_bytes: None,
+            metadata: None,
+            raw_meta: vec![],
+            iso21496_raw: None,
+        };
+        let out = render(&img, ViewMode::Sdr, 0.0);
+        let p = out.get_pixel(0, 0).0;
+        // ProPhoto gamma 1.8 mid-gray (128/255) has linear Y ~ 0.289 -> sRGB ~ 146 (neutral).
+        assert!(
+            (p[0] as i32 - 146).abs() <= 2,
+            "ProPhoto gray -> sRGB: {p:?}"
+        );
+        assert!((p[0] as i32 - p[1] as i32).abs() <= 1);
+        assert!((p[1] as i32 - p[2] as i32).abs() <= 1);
     }
 }

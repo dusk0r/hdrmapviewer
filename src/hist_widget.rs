@@ -388,8 +388,8 @@ pub fn cie_chromaticity_diagram(
 ) {
     use crate::analyze::{CIE_GRID_SIZE, CIE_X_MAX, CIE_Y_MAX};
     use crate::colorspace::{
-        cie_xy_to_srgb_approx, ColorPrimaries, BT2020_PRIMARIES_XY, D65_WHITE_XY, P3_PRIMARIES_XY,
-        SRGB_PRIMARIES_XY,
+        cie_xy_to_srgb_approx, ColorPrimaries, ADOBE_RGB_PRIMARIES_XY, BT2020_PRIMARIES_XY,
+        D65_WHITE_XY, P3_PRIMARIES_XY, PROPHOTO_PRIMARIES_XY, SRGB_PRIMARIES_XY,
     };
 
     let avail_w = ui.available_width().max(220.0);
@@ -496,11 +496,20 @@ pub fn cie_chromaticity_diagram(
         p.line_segment([pts[2], pts[0]], stroke);
     };
 
-    if primaries == ColorPrimaries::Bt2020 {
-        draw_triangle(
+    match primaries {
+        ColorPrimaries::Bt2020 => draw_triangle(
             BT2020_PRIMARIES_XY,
             egui::Stroke::new(1.2, Color32::from_rgb(190, 140, 255)),
-        );
+        ),
+        ColorPrimaries::AdobeRgb => draw_triangle(
+            ADOBE_RGB_PRIMARIES_XY,
+            egui::Stroke::new(1.3, Color32::from_rgb(120, 230, 120)),
+        ),
+        ColorPrimaries::ProPhotoRgb => draw_triangle(
+            PROPHOTO_PRIMARIES_XY,
+            egui::Stroke::new(1.2, Color32::from_rgb(255, 175, 90)),
+        ),
+        ColorPrimaries::Srgb | ColorPrimaries::DisplayP3 => {}
     }
     draw_triangle(
         P3_PRIMARIES_XY,
@@ -547,17 +556,26 @@ pub fn cie_chromaticity_diagram(
     // Compact legend in the top-right corner of the plot.
     let lx = rect.right() - 8.0;
     let mut ly = plot.top() + 2.0;
-    let legend_items: &[(&str, Color32)] = if primaries == ColorPrimaries::Bt2020 {
-        &[
+    let legend_items: &[(&str, Color32)] = match primaries {
+        ColorPrimaries::Bt2020 => &[
             ("sRGB", Color32::from_gray(235)),
             ("P3", Color32::from_rgb(0, 220, 230)),
             ("BT.2020", Color32::from_rgb(190, 140, 255)),
-        ]
-    } else {
-        &[
+        ],
+        ColorPrimaries::AdobeRgb => &[
             ("sRGB", Color32::from_gray(235)),
             ("P3", Color32::from_rgb(0, 220, 230)),
-        ]
+            ("Adobe RGB", Color32::from_rgb(120, 230, 120)),
+        ],
+        ColorPrimaries::ProPhotoRgb => &[
+            ("sRGB", Color32::from_gray(235)),
+            ("P3", Color32::from_rgb(0, 220, 230)),
+            ("ProPhoto", Color32::from_rgb(255, 175, 90)),
+        ],
+        ColorPrimaries::Srgb | ColorPrimaries::DisplayP3 => &[
+            ("sRGB", Color32::from_gray(235)),
+            ("P3", Color32::from_rgb(0, 220, 230)),
+        ],
     };
     for &(lbl, col) in legend_items {
         p.text(

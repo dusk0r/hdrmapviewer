@@ -369,8 +369,10 @@ pub struct HdrPixel {
 /// Core per-pixel HDR evaluation shared by both the LUT-accelerated batch
 /// [`HdrEvaluator`] and the zero-setup [`eval_single_pixel`] hover helper.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_hdr_core(
     sdr_lin: [f32; 3],
+    base_primaries: crate::colorspace::ColorPrimaries,
     gain_cs: crate::colorspace::GainColorSpace,
     meta: &GainMapMetadata,
     gain_sample: Option<u8>,
@@ -378,10 +380,11 @@ fn eval_hdr_core(
     log2_gain_mono: f32,
     log2_gain_rgb: Option<[f32; 3]>,
 ) -> HdrPixel {
-    use crate::colorspace::{mat3_mul, GainColorSpace, P3_LUMA, P3_TO_SRGB, SRGB_LUMA, SRGB_TO_P3};
+    use crate::colorspace::{mat3_mul, GainColorSpace, P3_LUMA, P3_TO_SRGB, SRGB_TO_P3};
+    let base_luma = base_primaries.luma_weights();
 
     if let Some(lg) = log2_gain_rgb {
-        let eff_lg = SRGB_LUMA[0] * lg[0] + SRGB_LUMA[1] * lg[1] + SRGB_LUMA[2] * lg[2];
+        let eff_lg = base_luma[0] * lg[0] + base_luma[1] * lg[1] + base_luma[2] * lg[2];
         match gain_cs {
             GainColorSpace::AlternateDisplayP3 => {
                 let base_p3 = mat3_mul(&SRGB_TO_P3, sdr_lin).map(|v| v.max(0.0));
@@ -402,12 +405,13 @@ fn eval_hdr_core(
             }
             GainColorSpace::Base => {
                 let hdr_rgb = apply_gain_rgb(sdr_lin, lg, meta).map(|v| v.max(0.0));
-                let hdr_lum = (SRGB_LUMA[0] * hdr_rgb[0]
-                    + SRGB_LUMA[1] * hdr_rgb[1]
-                    + SRGB_LUMA[2] * hdr_rgb[2])
+                let hdr_lum = (base_luma[0] * hdr_rgb[0]
+                    + base_luma[1] * hdr_rgb[1]
+                    + base_luma[2] * hdr_rgb[2])
                     .max(1e-9);
+                let hdr_srgb = base_primaries.to_srgb_linear(hdr_rgb).map(|v| v.max(0.0));
                 HdrPixel {
-                    hdr_srgb: hdr_rgb,
+                    hdr_srgb,
                     hdr_primaries_rgb: hdr_rgb,
                     hdr_lin_lum: hdr_lum,
                     eff_log2_gain: eff_lg,
@@ -419,11 +423,12 @@ fn eval_hdr_core(
         }
     } else {
         let sdr_lin_lum =
-            SRGB_LUMA[0] * sdr_lin[0] + SRGB_LUMA[1] * sdr_lin[1] + SRGB_LUMA[2] * sdr_lin[2];
+            base_luma[0] * sdr_lin[0] + base_luma[1] * sdr_lin[1] + base_luma[2] * sdr_lin[2];
         let hdr_lum = apply_gain_linear(sdr_lin_lum, log2_gain_mono, meta).max(1e-9);
         let hdr_rgb = sdr_lin.map(|c| apply_gain_linear(c, log2_gain_mono, meta).max(0.0));
+        let hdr_srgb = base_primaries.to_srgb_linear(hdr_rgb).map(|v| v.max(0.0));
         HdrPixel {
-            hdr_srgb: hdr_rgb,
+            hdr_srgb,
             hdr_primaries_rgb: hdr_rgb,
             hdr_lin_lum: hdr_lum,
             eff_log2_gain: log2_gain_mono,
@@ -438,6 +443,7 @@ fn eval_hdr_core(
 pub struct HdrEvaluator<'a> {
     meta: GainMapMetadata,
     gm: Option<&'a crate::model::GainMap>,
+    base_primaries: crate::colorspace::ColorPrimaries,
     gain_cs: crate::colorspace::GainColorSpace,
     lin_lut: [f32; 256],
     gain_lut: [f32; 256],
@@ -447,13 +453,15 @@ pub struct HdrEvaluator<'a> {
 impl<'a> HdrEvaluator<'a> {
     pub fn new(img: &'a crate::model::LoadedImage) -> Self {
         let meta = img.metadata.clone().unwrap_or_default();
+        let base_primaries = img.base_primaries();
         let gain_lut = meta.gain_lut();
         let gain_luts_rgb = meta.gain_luts_rgb();
         Self {
             meta,
             gm: img.gain_map.as_ref(),
+            base_primaries,
             gain_cs: img.gain_color_space(),
-            lin_lut: srgb_to_linear_lut(),
+            lin_lut: base_primaries.transfer().to_linear_lut(),
             gain_lut,
             gain_luts_rgb,
         }
@@ -489,6 +497,7 @@ impl<'a> HdrEvaluator<'a> {
                     ];
                     eval_hdr_core(
                         sdr_lin,
+                        self.base_primaries,
                         self.gain_cs,
                         &self.meta,
                         Some(s as u8),
@@ -499,6 +508,7 @@ impl<'a> HdrEvaluator<'a> {
                 } else {
                     eval_hdr_core(
                         sdr_lin,
+                        self.base_primaries,
                         self.gain_cs,
                         &self.meta,
                         Some(s as u8),
@@ -508,7 +518,16 @@ impl<'a> HdrEvaluator<'a> {
                     )
                 }
             }
-            None => eval_hdr_core(sdr_lin, self.gain_cs, &self.meta, None, None, 0.0, None),
+            None => eval_hdr_core(
+                sdr_lin,
+                self.base_primaries,
+                self.gain_cs,
+                &self.meta,
+                None,
+                None,
+                0.0,
+                None,
+            ),
         }
     }
 }
@@ -517,10 +536,12 @@ impl<'a> HdrEvaluator<'a> {
 pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]) -> HdrPixel {
     let default_meta = GainMapMetadata::default();
     let meta = img.metadata.as_ref().unwrap_or(&default_meta);
+    let base_primaries = img.base_primaries();
+    let tf = base_primaries.transfer();
     let sdr_lin = [
-        srgb_to_linear(rgb[0] as f32 / 255.0),
-        srgb_to_linear(rgb[1] as f32 / 255.0),
-        srgb_to_linear(rgb[2] as f32 / 255.0),
+        tf.to_linear(rgb[0] as f32 / 255.0),
+        tf.to_linear(rgb[1] as f32 / 255.0),
+        tf.to_linear(rgb[2] as f32 / 255.0),
     ];
     let gain_cs = img.gain_color_space();
     match (&img.gain_map, &img.metadata) {
@@ -537,17 +558,53 @@ pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]
                     m.log2_gain_channel(1, s_rgb[1] as f32 / 255.0),
                     m.log2_gain_channel(2, s_rgb[2] as f32 / 255.0),
                 ];
-                eval_hdr_core(sdr_lin, gain_cs, m, Some(s8), Some(s_rgb), 0.0, Some(lg))
+                eval_hdr_core(
+                    sdr_lin,
+                    base_primaries,
+                    gain_cs,
+                    m,
+                    Some(s8),
+                    Some(s_rgb),
+                    0.0,
+                    Some(lg),
+                )
             } else {
                 let lg = m.log2_gain(s8 as f32 / 255.0);
-                eval_hdr_core(sdr_lin, gain_cs, m, Some(s8), None, lg, None)
+                eval_hdr_core(
+                    sdr_lin,
+                    base_primaries,
+                    gain_cs,
+                    m,
+                    Some(s8),
+                    None,
+                    lg,
+                    None,
+                )
             }
         }
         (Some(g), None) => {
             let s8 = (g.samples[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            eval_hdr_core(sdr_lin, gain_cs, meta, Some(s8), None, 0.0, None)
+            eval_hdr_core(
+                sdr_lin,
+                base_primaries,
+                gain_cs,
+                meta,
+                Some(s8),
+                None,
+                0.0,
+                None,
+            )
         }
-        (None, _) => eval_hdr_core(sdr_lin, gain_cs, meta, None, None, 0.0, None),
+        (None, _) => eval_hdr_core(
+            sdr_lin,
+            base_primaries,
+            gain_cs,
+            meta,
+            None,
+            None,
+            0.0,
+            None,
+        ),
     }
 }
 

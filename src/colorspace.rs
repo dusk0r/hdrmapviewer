@@ -14,6 +14,12 @@ pub const P3_LUMA: [f32; 3] = [0.228_974_56, 0.691_738_5, 0.079_286_91];
 /// BT.2020 (D65) linear luminance weights (row Y of BT.2020 -> XYZ).
 pub const BT2020_LUMA: [f32; 3] = [0.262_700_2, 0.677_998_07, 0.059_301_72];
 
+/// Adobe RGB (1998, D65) linear luminance weights (row Y of Adobe RGB -> XYZ).
+pub const ADOBE_RGB_LUMA: [f32; 3] = [0.297_376_9, 0.627_349_1, 0.075_274_1];
+
+/// ProPhoto RGB (ROMM RGB, Bradford-adapted D50 -> D65) linear luminance weights.
+pub const PROPHOTO_LUMA: [f32; 3] = [0.268_338, 0.715_126_8, 0.016_535_2];
+
 /// Display P3 (D65) linear -> sRGB linear 3x3 matrix.
 pub const P3_TO_SRGB: [[f32; 3]; 3] = [
     [1.224_940_2, -0.224_940_18, 0.0],
@@ -33,6 +39,20 @@ pub const BT2020_TO_SRGB: [[f32; 3]; 3] = [
     [1.660_491, -0.587_641_1, -0.072_849_86],
     [-0.124_550_48, 1.132_899_9, -0.008_349_42],
     [-0.018_150_76, -0.100_578_9, 1.118_729_7],
+];
+
+/// Adobe RGB (1998, D65) linear -> sRGB linear 3x3 matrix.
+pub const ADOBE_RGB_TO_SRGB: [[f32; 3]; 3] = [
+    [1.398_283_2, -0.398_283_2, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -0.042_938_3, 1.042_938_3],
+];
+
+/// ProPhoto RGB (ROMM RGB, Bradford-adapted D50 -> D65) linear -> sRGB linear 3x3 matrix.
+pub const PROPHOTO_TO_SRGB: [[f32; 3]; 3] = [
+    [2.034_076, -0.727_334_2, -0.306_742],
+    [-0.228_813_1, 1.231_730_2, -0.002_916_7],
+    [-0.008_569_7, -0.153_286_7, 1.161_856_3],
 ];
 
 /// sRGB (D65) linear -> CIE 1931 XYZ 3x3 matrix.
@@ -56,6 +76,20 @@ pub const BT2020_TO_XYZ: [[f32; 3]; 3] = [
     [0.0, 0.028_072_7, 1.060_985_1],
 ];
 
+/// Adobe RGB (1998, D65) linear -> CIE 1931 XYZ 3x3 matrix.
+pub const ADOBE_RGB_TO_XYZ: [[f32; 3]; 3] = [
+    [0.576_730_9, 0.185_554, 0.188_185_2],
+    [0.297_376_9, 0.627_349_1, 0.075_274_1],
+    [0.027_034_3, 0.070_687_2, 0.991_108_5],
+];
+
+/// ProPhoto RGB (ROMM RGB, Bradford-adapted D50 -> D65) linear -> CIE 1931 XYZ (D65).
+pub const PROPHOTO_TO_XYZ: [[f32; 3]; 3] = [
+    [0.755_603_3, 0.112_784_9, 0.082_081_8],
+    [0.268_338, 0.715_126_8, 0.016_535_2],
+    [0.003_910_1, -0.012_918_7, 1.097_838_7],
+];
+
 /// CIE 1931 XYZ (D65) -> sRGB linear 3x3 matrix.
 pub const XYZ_TO_SRGB: [[f32; 3]; 3] = [
     [3.240_454_2, -1.537_138_5, -0.498_531_4],
@@ -67,6 +101,9 @@ pub const XYZ_TO_SRGB: [[f32; 3]; 3] = [
 pub const SRGB_PRIMARIES_XY: [[f32; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
 pub const P3_PRIMARIES_XY: [[f32; 2]; 3] = [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]];
 pub const BT2020_PRIMARIES_XY: [[f32; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+pub const ADOBE_RGB_PRIMARIES_XY: [[f32; 2]; 3] = [[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]];
+pub const PROPHOTO_PRIMARIES_XY: [[f32; 2]; 3] =
+    [[0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001]];
 /// CIE D65 white point in xy coordinates.
 pub const D65_WHITE_XY: [f32; 2] = [0.3127, 0.3290];
 
@@ -90,30 +127,104 @@ pub enum GainColorSpace {
     AlternateDisplayP3,
 }
 
+/// Electro-optical transfer function (EOTF) used to linearize an SDR base image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferFunction {
+    /// Piecewise sRGB / Display P3 transfer curve.
+    Srgb,
+    /// Adobe RGB (1998) pure gamma 563/256 (~2.1992).
+    AdobeRgb22,
+    /// ProPhoto RGB (ROMM RGB, ISO 22028-2) gamma 1.8 with linear toe.
+    ProPhoto18,
+}
+
+impl TransferFunction {
+    /// Gamma-encoded `[0, 1]` -> linear light `[0, 1]`.
+    #[inline]
+    pub fn to_linear(self, c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        match self {
+            TransferFunction::Srgb => crate::gainmap::srgb_to_linear(c),
+            TransferFunction::AdobeRgb22 => c.powf(563.0 / 256.0),
+            TransferFunction::ProPhoto18 => {
+                if c < 16.0 / 512.0 {
+                    c / 16.0
+                } else {
+                    c.powf(1.8)
+                }
+            }
+        }
+    }
+
+    /// Linear light `[0, 1]` -> gamma-encoded `[0, 1]`.
+    #[inline]
+    pub fn from_linear(self, l: f32) -> f32 {
+        let l = l.clamp(0.0, 1.0);
+        match self {
+            TransferFunction::Srgb => crate::gainmap::linear_to_srgb(l),
+            TransferFunction::AdobeRgb22 => l.powf(256.0 / 563.0),
+            TransferFunction::ProPhoto18 => {
+                if l < 1.0 / 512.0 {
+                    16.0 * l
+                } else {
+                    l.powf(1.0 / 1.8)
+                }
+            }
+        }
+    }
+
+    /// 256-entry LUT mapping 8-bit encoded samples (`0..=255`) to linear light.
+    pub fn to_linear_lut(self) -> [f32; 256] {
+        let mut lut = [0.0f32; 256];
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = self.to_linear(i as f32 / 255.0);
+        }
+        lut
+    }
+}
+
 /// RGB primaries of an image or HDR target space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorPrimaries {
     Srgb,
     DisplayP3,
     Bt2020,
+    AdobeRgb,
+    ProPhotoRgb,
 }
 
 impl ColorPrimaries {
-    /// Short German/technical label for badges and legends.
+    /// Short technical label for badges and legends.
     pub fn short_label(self) -> &'static str {
         match self {
             ColorPrimaries::Srgb => "sRGB",
             ColorPrimaries::DisplayP3 => "P3",
             ColorPrimaries::Bt2020 => "BT.2020",
+            ColorPrimaries::AdobeRgb => "Adobe RGB",
+            ColorPrimaries::ProPhotoRgb => "ProPhoto",
         }
     }
 
     /// Infer primaries from a color space description string.
     pub fn from_description(desc: Option<&str>) -> Self {
         match desc {
+            Some(s) if is_prophoto_rgb(s) => ColorPrimaries::ProPhotoRgb,
+            Some(s) if is_adobe_rgb(s) => ColorPrimaries::AdobeRgb,
             Some(s) if is_bt2020(s) => ColorPrimaries::Bt2020,
             Some(s) if is_display_p3(s) => ColorPrimaries::DisplayP3,
             _ => ColorPrimaries::Srgb,
+        }
+    }
+
+    /// Default SDR transfer curve associated with these primaries.
+    #[inline]
+    pub fn transfer(self) -> TransferFunction {
+        match self {
+            ColorPrimaries::AdobeRgb => TransferFunction::AdobeRgb22,
+            ColorPrimaries::ProPhotoRgb => TransferFunction::ProPhoto18,
+            ColorPrimaries::Srgb | ColorPrimaries::DisplayP3 | ColorPrimaries::Bt2020 => {
+                TransferFunction::Srgb
+            }
         }
     }
 
@@ -124,6 +235,8 @@ impl ColorPrimaries {
             ColorPrimaries::Srgb => SRGB_LUMA,
             ColorPrimaries::DisplayP3 => P3_LUMA,
             ColorPrimaries::Bt2020 => BT2020_LUMA,
+            ColorPrimaries::AdobeRgb => ADOBE_RGB_LUMA,
+            ColorPrimaries::ProPhotoRgb => PROPHOTO_LUMA,
         }
     }
 
@@ -135,16 +248,20 @@ impl ColorPrimaries {
             ColorPrimaries::Srgb => rgb,
             ColorPrimaries::DisplayP3 => mat3_mul(&P3_TO_SRGB, rgb),
             ColorPrimaries::Bt2020 => mat3_mul(&BT2020_TO_SRGB, rgb),
+            ColorPrimaries::AdobeRgb => mat3_mul(&ADOBE_RGB_TO_SRGB, rgb),
+            ColorPrimaries::ProPhotoRgb => mat3_mul(&PROPHOTO_TO_SRGB, rgb),
         }
     }
 
-    /// Convert linear RGB in these primaries to CIE 1931 XYZ.
+    /// Convert linear RGB in these primaries to CIE 1931 XYZ (D65-adapted).
     #[inline]
     pub fn to_xyz(self, rgb: [f32; 3]) -> [f32; 3] {
         match self {
             ColorPrimaries::Srgb => mat3_mul(&SRGB_TO_XYZ, rgb),
             ColorPrimaries::DisplayP3 => mat3_mul(&P3_TO_XYZ, rgb),
             ColorPrimaries::Bt2020 => mat3_mul(&BT2020_TO_XYZ, rgb),
+            ColorPrimaries::AdobeRgb => mat3_mul(&ADOBE_RGB_TO_XYZ, rgb),
+            ColorPrimaries::ProPhotoRgb => mat3_mul(&PROPHOTO_TO_XYZ, rgb),
         }
     }
 }
@@ -159,6 +276,21 @@ pub fn is_display_p3(desc: &str) -> bool {
 pub fn is_bt2020(desc: &str) -> bool {
     let up = desc.to_ascii_uppercase();
     up.contains("2020")
+}
+
+/// True if a color space label identifies Adobe RGB (1998) / opRGB / ClayRGB.
+pub fn is_adobe_rgb(desc: &str) -> bool {
+    let up = desc.to_ascii_uppercase();
+    up.contains("ADOBE RGB")
+        || up.contains("ADOBERGB")
+        || up.contains("OPRGB")
+        || up.contains("CLAYRGB")
+}
+
+/// True if a color space label identifies ProPhoto RGB / ROMM RGB.
+pub fn is_prophoto_rgb(desc: &str) -> bool {
+    let up = desc.to_ascii_uppercase();
+    up.contains("PROPHOTO") || up.contains("ROMM")
 }
 
 /// True if a color space label identifies sRGB / BT.709.
@@ -481,5 +613,66 @@ mod tests {
         assert!((p3_g[0] - P3_PRIMARIES_XY[1][0]).abs() < 0.001);
         assert!((p3_g[1] - P3_PRIMARIES_XY[1][1]).abs() < 0.001);
         assert!(rgb_to_cie_xy([0.0, 0.0, 0.0], ColorPrimaries::Srgb).is_none());
+    }
+
+    #[test]
+    fn adobe_rgb_and_prophoto_matrices_preserve_d65_white_and_gamut() {
+        for prim in [ColorPrimaries::AdobeRgb, ColorPrimaries::ProPhotoRgb] {
+            // Neutral white [1, 1, 1] maps to sRGB [1, 1, 1] and D65 xy.
+            let srgb_w = prim.to_srgb_linear([1.0, 1.0, 1.0]);
+            for c in srgb_w {
+                assert!((c - 1.0).abs() < 1e-4, "{prim:?} white -> sRGB {srgb_w:?}");
+            }
+            let xy_w = rgb_to_cie_xy([1.0, 1.0, 1.0], prim).unwrap();
+            assert!((xy_w[0] - D65_WHITE_XY[0]).abs() < 0.001);
+            assert!((xy_w[1] - D65_WHITE_XY[1]).abs() < 0.001);
+            // Neutral gray is strictly inside sRGB (0 wide-gamut excess).
+            assert_eq!(wide_gamut_excess([0.5, 0.5, 0.5], prim), 0.0);
+            // Pure green lies far outside sRGB -> excess = 1.0.
+            let g_ex = wide_gamut_excess([0.0, 1.0, 0.0], prim);
+            assert!((g_ex - 1.0).abs() < 1e-4, "{prim:?} green excess: {g_ex}");
+        }
+        // Adobe RGB shares sRGB red & blue primaries -> 0 excess there.
+        assert_eq!(
+            wide_gamut_excess([1.0, 0.0, 0.0], ColorPrimaries::AdobeRgb),
+            0.0
+        );
+        assert_eq!(
+            wide_gamut_excess([0.0, 0.0, 1.0], ColorPrimaries::AdobeRgb),
+            0.0
+        );
+        // ProPhoto RGB red exceeds sRGB -> excess = 1.0.
+        let pp_r = wide_gamut_excess([1.0, 0.0, 0.0], ColorPrimaries::ProPhotoRgb);
+        assert!((pp_r - 1.0).abs() < 1e-4, "ProPhoto red excess: {pp_r}");
+    }
+
+    #[test]
+    fn transfer_functions_roundtrip_and_description_detection() {
+        for tf in [
+            TransferFunction::Srgb,
+            TransferFunction::AdobeRgb22,
+            TransferFunction::ProPhoto18,
+        ] {
+            for &v in &[0.0f32, 0.01, 0.03125, 0.18, 0.5, 1.0] {
+                let lin = tf.to_linear(v);
+                let back = tf.from_linear(lin);
+                assert!(
+                    (back - v).abs() < 1e-5,
+                    "{tf:?} roundtrip {v} -> {lin} -> {back}"
+                );
+            }
+        }
+        assert_eq!(
+            ColorPrimaries::from_description(Some("Adobe RGB (1998) (ICC)")),
+            ColorPrimaries::AdobeRgb
+        );
+        assert_eq!(
+            ColorPrimaries::from_description(Some("ProPhoto RGB (ICC)")),
+            ColorPrimaries::ProPhotoRgb
+        );
+        assert_eq!(
+            ColorPrimaries::from_description(Some("ROMM RGB ISO22028-2")),
+            ColorPrimaries::ProPhotoRgb
+        );
     }
 }

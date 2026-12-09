@@ -369,7 +369,8 @@ impl HdrViewerApp {
             TextureOptions::LINEAR
         };
         let img = self.image.clone()?;
-        if mode == ViewMode::Sdr {
+        if mode == ViewMode::Sdr && img.base_primaries() == crate::colorspace::ColorPrimaries::Srgb
+        {
             let (w, h) = img.base.dimensions();
             let ci = egui::ColorImage::from_rgb([w as usize, h as usize], img.base.as_raw());
             let tex = ctx.load_texture(format!("view-Sdr-{nearest}"), ci, opts);
