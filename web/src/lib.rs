@@ -15,11 +15,27 @@ pub async fn start() -> Result<(), JsValue> {
         .ok_or_else(|| JsValue::from_str("no #canvas element"))?
         .dyn_into::<web_sys::HtmlCanvasElement>()
         .map_err(|_| JsValue::from_str("#canvas is not a canvas"))?;
-    eframe::WebRunner::new()
+
+    let result = eframe::WebRunner::new()
         .start(
             canvas,
             eframe::WebOptions::default(),
             Box::new(|_cc| Ok(Box::new(hdrmapviewer::app::HdrViewerApp::new()))),
         )
-        .await
+        .await;
+
+    match result {
+        Ok(()) => {
+            if let Some(loading) = document.get_element_by_id("loading") {
+                loading.remove();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(el) = document.get_element_by_id("loading-text") {
+                el.set_text_content(Some(&format!("Startup error: {e:?}")));
+            }
+            Err(e)
+        }
+    }
 }

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="hdrGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1e3cff"/>
+      <stop offset="35%" stop-color="#00dce6"/>
+      <stop offset="70%" stop-color="#ffe600"/>
+      <stop offset="100%" stop-color="#ff2828"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="#141416"/>
+  <rect x="44" y="44" width="424" height="424" rx="68" fill="#1c1d22" stroke="#30323c" stroke-width="6"/>
+  <!-- Stylized luminance histogram bars -->
+  <g fill="#5b6173" opacity="0.55">
+    <rect x="92" y="250" width="24" height="78" rx="4"/>
+    <rect x="128" y="218" width="24" height="110" rx="4"/>
+    <rect x="164" y="186" width="24" height="142" rx="4"/>
+    <rect x="200" y="164" width="24" height="164" rx="4"/>
+    <rect x="236" y="196" width="24" height="132" rx="4"/>
+  </g>
+  <!-- HDR overshoot bars above SDR white -->
+  <g fill="#ffaa3c">
+    <rect x="284" y="150" width="24" height="178" rx="4"/>
+    <rect x="320" y="116" width="24" height="212" rx="4"/>
+    <rect x="356" y="168" width="24" height="160" rx="4"/>
+    <rect x="392" y="228" width="24" height="100" rx="4"/>
+  </g>
+  <!-- SDR white divider line -->
+  <line x1="272" y1="104" x2="272" y2="338" stroke="#e8e8ea" stroke-width="4" stroke-dasharray="10 8"/>
+  <!-- Color-scale bar -->
+  <rect x="92" y="360" width="328" height="22" rx="11" fill="url(#hdrGrad)"/>
+  <!-- Clean HDR label -->
+  <text x="256" y="434" text-anchor="middle" fill="#e8e8ea" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="44" font-weight="700" letter-spacing="8">HDR</text>
+</svg>

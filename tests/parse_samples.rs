@@ -297,3 +297,37 @@ fn sniffing() {
     assert_eq!(model::sniff(b"\xFF\x0A\x00\x00"), model::Format::Jxl);
     assert_eq!(model::sniff(b"hello world!!"), model::Format::Unknown);
 }
+
+#[test]
+fn synthetische_bt2020_und_romm_samples_werden_erkannt() {
+    use hdrmapviewer::colorspace::ColorPrimaries;
+    for (file, expected_prim) in [
+        ("ultrahdr_rgb/synthetic_bt2020.jpg", ColorPrimaries::Bt2020),
+        (
+            "ultrahdr_rgb/synthetic_romm_prophoto.jpg",
+            ColorPrimaries::ProPhotoRgb,
+        ),
+    ] {
+        let p = samples().join(file);
+        let img = model::load(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(img.base_primaries(), expected_prim, "{file}");
+        assert_eq!(img.hdr_primaries(), expected_prim, "{file}");
+        assert!(img.gain_map.is_some(), "{file} braucht Gain Map");
+        let a = analyze::analyze(&img);
+        assert!(a.hdr_pixel_count > 10_000, "{file}: zu wenige HDR-Pixel");
+        assert!(
+            a.wide_gamut_pixel_count > 10_000,
+            "{file}: zu wenige Wide-Gamut-Pixel"
+        );
+        assert!(
+            a.hdr_and_wide_gamut_count > 5_000,
+            "{file}: zu wenige HDR+Wide-Gamut-Pixel"
+        );
+        // Neutral gray ramp at top-left must remain inside sRGB (0 wide-gamut excess).
+        let pi = analyze::pixel_info(&img, 100, 20).unwrap();
+        assert!(
+            !pi.is_wide_gamut,
+            "{file}: neutrales Grau darf kein Wide Gamut sein"
+        );
+    }
+}

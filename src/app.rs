@@ -16,12 +16,18 @@ use std::sync::{mpsc, Arc, Mutex};
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 16.0;
 const NEAREST_ZOOM_THRESHOLD: f32 = 2.0;
+/// Viewport width below which the UI switches to compact / mobile layout.
+const COMPACT_WIDTH: f32 = 760.0;
 
 #[cfg(not(target_arch = "wasm32"))]
 const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif"];
 
-/// Result of an async file read on the web, delivered via channel.
-type WebFileResult = (String, Result<Vec<u8>, String>);
+/// Async file events from the web file picker or drag & drop.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum WebFileEvent {
+    Reading(String),
+    Ready(String, Result<Vec<u8>, String>),
+}
 
 /// Shared progress state, updated by background jobs.
 #[derive(Clone)]
@@ -37,12 +43,16 @@ enum LoadSrc {
     Path(PathBuf),
 }
 
-/// Result of a background job, delivered via channel.
+/// Result of a background job, delivered via channel (2-stage load: Decoded -> Analyzed).
 enum JobResult {
-    Loaded {
+    Decoded {
         gen_id: u64,
         name: String,
-        result: Result<Box<(Arc<LoadedImage>, Analysis)>, String>,
+        result: Result<Arc<LoadedImage>, String>,
+    },
+    Analyzed {
+        gen_id: u64,
+        analysis: Box<Analysis>,
     },
     Rendered {
         gen_id: u64,
@@ -59,14 +69,20 @@ fn set_progress(prog: &Arc<Mutex<ProgressState>>, ctx: &egui::Context, frac: f32
     ctx.request_repaint();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_job<F: FnOnce() + Send + 'static>(f: F) {
-    std::thread::spawn(f);
-}
-
+/// Yield back to the browser event loop so pending loading UI / decoded frames
+/// are actually painted before synchronous WASM CPU work starts.
 #[cfg(target_arch = "wasm32")]
-fn spawn_job<F: FnOnce() + Send + 'static>(f: F) {
-    wasm_bindgen_futures::spawn_local(async move { f() });
+async fn yield_frame() {
+    use wasm_bindgen::JsCast;
+    let promise = web_sys::js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(win) = web_sys::window() {
+            let _ = win
+                .set_timeout_with_callback_and_timeout_and_arguments_0(resolve.unchecked_ref(), 25);
+        } else {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Structured status bar message so changing the UI language updates it immediately.
@@ -128,21 +144,26 @@ pub struct HdrViewerApp {
     sibling_idx: Option<usize>,
     status: StatusMsg,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    web_file_tx: mpsc::Sender<WebFileResult>,
-    web_file_rx: mpsc::Receiver<WebFileResult>,
+    web_file_tx: mpsc::Sender<WebFileEvent>,
+    web_file_rx: mpsc::Receiver<WebFileEvent>,
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
     progress: Option<Arc<Mutex<ProgressState>>>,
     load_pending: bool,
+    analyze_pending: bool,
     pending_render: Option<ViewMode>,
     /// Monotonic generation incremented on every new image load to drop stale jobs.
     image_gen: u64,
     /// Pixel currently under the mouse cursor in base-image coordinates.
     hover: Option<(u32, u32)>,
-    /// Pixel pinned by left-clicking the image (stays locked while switching views).
+    /// Pixel pinned by left-clicking/tapping the image (stays locked while switching views).
     pinned: Option<(u32, u32)>,
-    /// Whether the right inspector panel is visible (`Tab` toggles).
+    /// Whether the inspector panel / mobile bottom sheet is visible (`Tab` toggles).
     show_panel: bool,
+    /// Set after the first frame initializes `show_panel` based on viewport width.
+    panel_initialized: bool,
+    /// True while the mobile `Orig` hold-to-peek button is pressed.
+    touch_peek_original: bool,
     /// Whether the compact keyboard-shortcut cheat-sheet bar is visible (`?` toggles).
     show_shortcuts: bool,
     /// Timestamp (`input.time`) until which the Copy button shows "Copied".
@@ -183,11 +204,14 @@ impl HdrViewerApp {
             job_rx: jrx,
             progress: None,
             load_pending: false,
+            analyze_pending: false,
             pending_render: None,
             image_gen: 0,
             hover: None,
             pinned: None,
             show_panel: true,
+            panel_initialized: false,
+            touch_peek_original: false,
             show_shortcuts: false,
             copied_until: None,
             show_licenses: false,
@@ -211,46 +235,99 @@ impl HdrViewerApp {
         }
     }
 
-    /// Start loading + decoding + analyzing in the background.
+    /// Start 2-stage loading in the background:
+    /// Stage 1 decodes the image and displays it immediately;
+    /// Stage 2 runs full-image histogram & gamut analysis.
     fn spawn_load(&mut self, ctx: &egui::Context, name: String, src: LoadSrc) {
         self.image_gen = self.image_gen.wrapping_add(1);
         let gen_id = self.image_gen;
         let s = i18n::strings(self.lang);
         let prog = Arc::new(Mutex::new(ProgressState {
             label: format!("{} {name} …", s.progress_loading_prefix),
-            frac: 0.05,
+            frac: 0.10,
         }));
         self.progress = Some(prog.clone());
         self.load_pending = true;
+        self.analyze_pending = false;
         self.pending_render = None;
+        ctx.request_repaint();
+
         let tx = self.job_tx.clone();
         let ctx2 = ctx.clone();
-        spawn_job(move || {
+
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
             let data = match &src {
                 LoadSrc::Bytes(b) => Ok(b.clone()),
-                #[cfg(not(target_arch = "wasm32"))]
                 LoadSrc::Path(p) => std::fs::read(p).map_err(|e| e.to_string()),
             };
-            let result = match data {
+            let decoded = match data {
                 Err(e) => Err(e),
                 Ok(d) => {
                     set_progress(&prog, &ctx2, 0.25, s.progress_decoding);
-                    match model::load_from_bytes(&name, &d) {
-                        Err(e) => Err(e),
-                        Ok(img) => {
-                            set_progress(&prog, &ctx2, 0.6, s.progress_analyzing);
-                            let a = analyze::analyze(&img);
-                            set_progress(&prog, &ctx2, 0.95, s.progress_done);
-                            Ok(Box::new((Arc::new(img), a)))
-                        }
-                    }
+                    model::load_from_bytes(&name, &d).map(Arc::new)
                 }
             };
-            let _ = tx.send(JobResult::Loaded {
-                gen_id,
-                name,
-                result,
-            });
+            match decoded {
+                Err(e) => {
+                    let _ = tx.send(JobResult::Decoded {
+                        gen_id,
+                        name,
+                        result: Err(e),
+                    });
+                    ctx2.request_repaint();
+                }
+                Ok(img) => {
+                    let _ = tx.send(JobResult::Decoded {
+                        gen_id,
+                        name,
+                        result: Ok(img.clone()),
+                    });
+                    set_progress(&prog, &ctx2, 0.65, s.progress_analyzing);
+                    let a = analyze::analyze(&img);
+                    set_progress(&prog, &ctx2, 0.95, s.progress_done);
+                    let _ = tx.send(JobResult::Analyzed {
+                        gen_id,
+                        analysis: Box::new(a),
+                    });
+                    ctx2.request_repaint();
+                }
+            }
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            set_progress(&prog, &ctx2, 0.20, s.progress_decoding);
+            // Let the browser paint the loading overlay before synchronous decode starts.
+            yield_frame().await;
+            let LoadSrc::Bytes(d) = src;
+            match model::load_from_bytes(&name, &d).map(Arc::new) {
+                Err(e) => {
+                    let _ = tx.send(JobResult::Decoded {
+                        gen_id,
+                        name,
+                        result: Err(e),
+                    });
+                    ctx2.request_repaint();
+                }
+                Ok(img) => {
+                    let _ = tx.send(JobResult::Decoded {
+                        gen_id,
+                        name,
+                        result: Ok(img.clone()),
+                    });
+                    set_progress(&prog, &ctx2, 0.65, s.progress_analyzing);
+                    // Let the browser paint the decoded image before running full analysis.
+                    yield_frame().await;
+                    let a = analyze::analyze(&img);
+                    set_progress(&prog, &ctx2, 0.95, s.progress_done);
+                    let _ = tx.send(JobResult::Analyzed {
+                        gen_id,
+                        analysis: Box::new(a),
+                    });
+                    ctx2.request_repaint();
+                }
+            }
         });
     }
 
@@ -335,8 +412,9 @@ impl HdrViewerApp {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn open_dialog(&mut self, _ctx: &egui::Context) {
+    fn open_dialog(&mut self, ctx: &egui::Context) {
         let tx = self.web_file_tx.clone();
+        let ctx2 = ctx.clone();
         let filter_name = i18n::strings(self.lang).file_filter_images;
         wasm_bindgen_futures::spawn_local(async move {
             let dlg = rfd::AsyncFileDialog::new().add_filter(
@@ -345,8 +423,12 @@ impl HdrViewerApp {
             );
             if let Some(h) = dlg.pick_file().await {
                 let name = h.file_name();
+                let _ = tx.send(WebFileEvent::Reading(name.clone()));
+                ctx2.request_repaint();
+                yield_frame().await;
                 let bytes = h.read().await;
-                let _ = tx.send((name, Ok(bytes)));
+                let _ = tx.send(WebFileEvent::Ready(name, Ok(bytes)));
+                ctx2.request_repaint();
             }
         });
     }
@@ -403,14 +485,28 @@ impl HdrViewerApp {
         }));
         self.progress = Some(prog.clone());
         self.pending_render = Some(mode);
+        ctx.request_repaint();
         let gen_id = self.image_gen;
         let tx = self.job_tx.clone();
         let ctx2 = ctx.clone();
-        spawn_job(move || {
+
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
             let rgba = render::render_with_progress(&img, mode, axis_max, &|f| {
                 set_progress(&prog, &ctx2, f, s.progress_rendering)
             });
             let _ = tx.send(JobResult::Rendered { gen_id, mode, rgba });
+            ctx2.request_repaint();
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            yield_frame().await;
+            let rgba = render::render_with_progress(&img, mode, axis_max, &|f| {
+                set_progress(&prog, &ctx2, f, s.progress_rendering)
+            });
+            let _ = tx.send(JobResult::Rendered { gen_id, mode, rgba });
+            ctx2.request_repaint();
         });
         None
     }
@@ -589,14 +685,130 @@ impl HdrViewerApp {
         #[cfg(target_arch = "wasm32")]
         let _ = (prev_file, next_file);
     }
+
+    /// Grouped view-mode ComboBox (shared between desktop and compact mobile toolbars).
+    fn render_view_mode_combo(&mut self, ui: &mut egui::Ui, width: f32) {
+        let lang = self.lang;
+        let s = i18n::strings(lang);
+        let cur_idx = ViewMode::ALL
+            .iter()
+            .position(|&m| m == self.mode)
+            .unwrap_or(0)
+            + 1;
+        egui::ComboBox::from_id_salt("view_mode")
+            .width(width)
+            .selected_text(format!("{cur_idx} · {}", self.mode.label_i18n(lang)))
+            .show_ui(ui, |ui| {
+                let groups: [(&str, &[ViewMode]); 3] = [
+                    (
+                        s.group_base_views,
+                        &[ViewMode::Sdr, ViewMode::HdrPreview, ViewMode::GainMapGray],
+                    ),
+                    (
+                        s.group_hdr_overlays,
+                        &[
+                            ViewMode::OverlayPink,
+                            ViewMode::OverlayColorScale,
+                            ViewMode::OverlayColorScaleAll,
+                            ViewMode::OverlayHdrHighlight,
+                        ],
+                    ),
+                    (
+                        s.group_gamut_overlays,
+                        &[
+                            ViewMode::OverlayWideGamutHighlight,
+                            ViewMode::OverlayHdrAndGamut,
+                        ],
+                    ),
+                ];
+                let mut num = 1usize;
+                for (gi, (heading, modes)) in groups.iter().enumerate() {
+                    if gi > 0 {
+                        ui.separator();
+                    }
+                    ui.label(egui::RichText::new(*heading).small().weak());
+                    for &m in *modes {
+                        ui.selectable_value(
+                            &mut self.mode,
+                            m,
+                            format!("{num} · {}", m.label_i18n(lang)),
+                        );
+                        num += 1;
+                    }
+                }
+            })
+            .response
+            .on_hover_text(s.ctrl_peek_tooltip);
+    }
+
+    /// Paint a calm centered loading card over `panel_rect` while reading, decoding, or rendering.
+    fn paint_loading_overlay(&self, ctx: &egui::Context, panel_rect: Rect) {
+        let Some(prog) = &self.progress else {
+            return;
+        };
+        let (label, frac) = prog
+            .lock()
+            .map(|p| (p.label.clone(), p.frac))
+            .unwrap_or_else(|_| (String::new(), 0.0));
+        let card_w = (panel_rect.width() - 32.0).clamp(180.0, 290.0);
+        let card_h = 68.0;
+        let card = Rect::from_center_size(panel_rect.center(), Vec2::new(card_w, card_h));
+        let layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("viewport_loading_overlay"),
+        );
+        let p = ctx.layer_painter(layer).with_clip_rect(panel_rect);
+        p.rect(
+            card,
+            egui::CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(20, 20, 24, 232),
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 50)),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(card.center().x, card.top() + 18.0);
+        p.text(
+            text_pos,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.5),
+            Color32::from_gray(235),
+        );
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(card.left() + 14.0, card.bottom() - 22.0),
+            Pos2::new(card.right() - 14.0, card.bottom() - 12.0),
+        );
+        p.rect_filled(
+            bar_rect,
+            egui::CornerRadius::same(4),
+            Color32::from_gray(46),
+        );
+        let fill_w = (bar_rect.width() * frac.clamp(0.05, 1.0)).max(6.0);
+        let fill_rect =
+            Rect::from_min_size(bar_rect.left_top(), Vec2::new(fill_w, bar_rect.height()));
+        p.rect_filled(
+            fill_rect,
+            egui::CornerRadius::same(4),
+            Color32::from_rgb(110, 175, 255),
+        );
+    }
 }
 
 impl eframe::App for HdrViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // results from background jobs (load/analyze, view rendering)
+        let ctx0 = ui.ctx().clone();
+        let screen_rect = ctx0.content_rect();
+        let is_compact = screen_rect.width() < COMPACT_WIDTH;
+        if !self.panel_initialized {
+            self.show_panel = !is_compact;
+            self.panel_initialized = true;
+        }
+        // Reset per-frame touch peek flag before toolbar renders.
+        self.touch_peek_original = false;
+
+        // results from background jobs (2-stage decode -> analyze, view rendering)
         while let Ok(job) = self.job_rx.try_recv() {
             match job {
-                JobResult::Loaded {
+                JobResult::Decoded {
                     gen_id,
                     name,
                     result,
@@ -605,10 +817,8 @@ impl eframe::App for HdrViewerApp {
                         continue; // stale load superseded by a newer one
                     }
                     self.load_pending = false;
-                    self.progress = None;
                     match result {
-                        Ok(boxed) => {
-                            let (img, a) = *boxed;
+                        Ok(img) => {
                             let (w, h) = img.base.dimensions();
                             self.status = StatusMsg::Loaded {
                                 name: name.clone(),
@@ -618,25 +828,44 @@ impl eframe::App for HdrViewerApp {
                             };
                             self.path = Some(PathBuf::from(name));
                             self.image = Some(img.clone());
-                            self.analysis = Some(a);
+                            self.analysis = None;
+                            self.analyze_pending = true;
                             self.textures.clear();
                             self.last_rendered = None;
-                            // Pre-upload SDR base texture so holding Ctrl in any overlay
-                            // switches to the original image instantaneously.
-                            let ci = egui::ColorImage::from_rgb(
-                                [w as usize, h as usize],
-                                img.base.as_raw(),
-                            );
-                            let sdr_tex =
-                                ui.ctx()
-                                    .load_texture("view-Sdr-false", ci, TextureOptions::LINEAR);
-                            self.textures.insert((ViewMode::Sdr, false), sdr_tex);
+                            // Pre-upload raw SDR base texture only for sRGB images
+                            // (non-sRGB primaries render color-managed via render_with_progress).
+                            if img.base_primaries() == crate::colorspace::ColorPrimaries::Srgb {
+                                let ci = egui::ColorImage::from_rgb(
+                                    [w as usize, h as usize],
+                                    img.base.as_raw(),
+                                );
+                                let sdr_tex = ui.ctx().load_texture(
+                                    "view-Sdr-false",
+                                    ci,
+                                    TextureOptions::LINEAR,
+                                );
+                                self.textures.insert((ViewMode::Sdr, false), sdr_tex);
+                            }
                             self.pending_render = None;
                             self.hover = None;
                             self.pinned = None;
                             self.reset_view();
                         }
-                        Err(e) => self.status = StatusMsg::Error(e),
+                        Err(e) => {
+                            self.progress = None;
+                            self.analyze_pending = false;
+                            self.status = StatusMsg::Error(e);
+                        }
+                    }
+                }
+                JobResult::Analyzed { gen_id, analysis } => {
+                    if gen_id != self.image_gen {
+                        continue;
+                    }
+                    self.analyze_pending = false;
+                    self.analysis = Some(*analysis);
+                    if !self.load_pending && self.pending_render.is_none() {
+                        self.progress = None;
                     }
                 }
                 JobResult::Rendered { gen_id, mode, rgba } => {
@@ -644,7 +873,7 @@ impl eframe::App for HdrViewerApp {
                         continue; // stale render from a previous image
                     }
                     self.pending_render = None;
-                    if !self.load_pending {
+                    if !self.load_pending && !self.analyze_pending {
                         self.progress = None;
                     }
                     let (w, h) = rgba.dimensions();
@@ -667,12 +896,26 @@ impl eframe::App for HdrViewerApp {
             }
         }
 
-        // async file results from the web (file picker / drag & drop)
-        let ctx0 = ui.ctx().clone();
-        while let Ok((name, res)) = self.web_file_rx.try_recv() {
-            match res {
-                Ok(bytes) => self.open_bytes(&ctx0, &name, bytes),
-                Err(e) => self.status = StatusMsg::Error(e),
+        // async file events from the web (file picker / drag & drop)
+        while let Ok(ev) = self.web_file_rx.try_recv() {
+            match ev {
+                WebFileEvent::Reading(name) => {
+                    let s = i18n::strings(self.lang);
+                    self.progress = Some(Arc::new(Mutex::new(ProgressState {
+                        label: format!("{} {name} …", s.progress_reading_prefix),
+                        frac: 0.08,
+                    })));
+                    self.load_pending = true;
+                    ctx0.request_repaint();
+                }
+                WebFileEvent::Ready(name, res) => match res {
+                    Ok(bytes) => self.open_bytes(&ctx0, &name, bytes),
+                    Err(e) => {
+                        self.load_pending = false;
+                        self.progress = None;
+                        self.status = StatusMsg::Error(e);
+                    }
+                },
             }
         }
 
@@ -696,9 +939,14 @@ impl eframe::App for HdrViewerApp {
             #[cfg(target_arch = "wasm32")]
             {
                 let tx = self.web_file_tx.clone();
+                let ctx2 = ctx0.clone();
                 wasm_bindgen_futures::spawn_local(async move {
+                    let _ = tx.send(WebFileEvent::Reading(name.clone()));
+                    ctx2.request_repaint();
+                    yield_frame().await;
                     let res = f.bytes_async().await;
-                    let _ = tx.send((name, res));
+                    let _ = tx.send(WebFileEvent::Ready(name, res));
+                    ctx2.request_repaint();
                 });
             }
         }
@@ -715,671 +963,783 @@ impl eframe::App for HdrViewerApp {
             .as_ref()
             .and_then(|img| active_coord.and_then(|(x, y)| analyze::pixel_info(img, x, y)));
 
-        // === TOP BAR (clean 3-zone layout, right-aligned utilities never clip) ===
+        // === TOP BAR (Desktop: 3-zone single row | Mobile/Compact: clean 2-row touch bar) ===
         egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let ctx = ui.ctx().clone();
-                if ui.button(s.open_file).clicked() {
-                    self.open_dialog(&ctx);
-                }
-                if ui.button(s.load_sample).clicked() {
-                    self.open_bytes(
-                        &ctx,
-                        s.embedded_sample_name,
-                        include_bytes!("../samples/embedded_sample.jpg").to_vec(),
-                    );
-                }
-
-                // Desktop sibling navigation (‹ file (2/6) ›) when opened from a folder.
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.siblings.len() > 1 {
-                    if ui
-                        .small_button("‹")
-                        .on_hover_text(s.prev_file_tooltip)
-                        .clicked()
-                    {
-                        self.step_sibling(&ctx, -1);
+            if is_compact {
+                ui.spacing_mut().interact_size.y = 32.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
+                // Row 1: Primary file actions + Info sheet toggle + Overflow menu (⋯)
+                ui.horizontal(|ui| {
+                    let ctx = ui.ctx().clone();
+                    if ui.button(s.open_file).clicked() {
+                        self.open_dialog(&ctx);
                     }
-                    if let Some(idx) = self.sibling_idx {
-                        ui.label(
-                            egui::RichText::new(format!("{}/{}", idx + 1, self.siblings.len()))
-                                .monospace()
-                                .weak(),
+                    if ui.button(s.load_sample).clicked() {
+                        self.open_bytes(
+                            &ctx,
+                            s.embedded_sample_name,
+                            include_bytes!("../samples/embedded_sample.jpg").to_vec(),
                         );
                     }
-                    if ui
-                        .small_button("›")
-                        .on_hover_text(s.next_file_tooltip)
-                        .clicked()
-                    {
-                        self.step_sibling(&ctx, 1);
-                    }
-                }
-
-                ui.separator();
-
-                // Grouped view-mode selector with 1..9 shortcut indices.
-                ui.label(s.view_label);
-                let cur_idx = ViewMode::ALL
-                    .iter()
-                    .position(|&m| m == self.mode)
-                    .unwrap_or(0)
-                    + 1;
-                egui::ComboBox::from_id_salt("view_mode")
-                    .width(235.0)
-                    .selected_text(format!("{cur_idx} · {}", self.mode.label_i18n(lang)))
-                    .show_ui(ui, |ui| {
-                        let groups: [(&str, &[ViewMode]); 3] = [
-                            (
-                                s.group_base_views,
-                                &[ViewMode::Sdr, ViewMode::HdrPreview, ViewMode::GainMapGray],
-                            ),
-                            (
-                                s.group_hdr_overlays,
-                                &[
-                                    ViewMode::OverlayPink,
-                                    ViewMode::OverlayColorScale,
-                                    ViewMode::OverlayColorScaleAll,
-                                    ViewMode::OverlayHdrHighlight,
-                                ],
-                            ),
-                            (
-                                s.group_gamut_overlays,
-                                &[
-                                    ViewMode::OverlayWideGamutHighlight,
-                                    ViewMode::OverlayHdrAndGamut,
-                                ],
-                            ),
-                        ];
-                        let mut num = 1usize;
-                        for (gi, (heading, modes)) in groups.iter().enumerate() {
-                            if gi > 0 {
-                                ui.separator();
-                            }
-                            ui.label(egui::RichText::new(*heading).small().weak());
-                            for &m in *modes {
-                                ui.selectable_value(
-                                    &mut self.mode,
-                                    m,
-                                    format!("{num} · {}", m.label_i18n(lang)),
-                                );
-                                num += 1;
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(s.ctrl_peek_tooltip);
-
-                // Compact direct Zoom controls: [Fit] [1:1] [-] 100% [+]
-                if ui.selectable_label(self.zoom_fit, s.zoom_fit).clicked() {
-                    self.reset_view();
-                }
-                if ui
-                    .selectable_label(
-                        !self.zoom_fit && (self.zoom_scale - 1.0).abs() < 1e-3,
-                        "1:1",
-                    )
-                    .clicked()
-                {
-                    self.zoom_fit = false;
-                    self.zoom_scale = 1.0;
-                    self.pan = Vec2::ZERO;
-                }
-                if ui.small_button("−").clicked() {
-                    self.zoom_fit = false;
-                    self.zoom_scale = (self.zoom_scale / 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
-                }
-                let pct_text = if self.zoom_fit {
-                    s.zoom_fit.to_string()
-                } else {
-                    format!("{:.0}%", self.zoom_scale * 100.0)
-                };
-                ui.label(egui::RichText::new(pct_text).monospace());
-                if ui.small_button("+").clicked() {
-                    self.zoom_fit = false;
-                    self.zoom_scale = (self.zoom_scale * 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
-                }
-
-                // Right-aligned utilities: Panel toggle, Licenses, Language, Shortcuts, Progress.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_lbl = if self.show_panel { "⇥" } else { "⇤" };
-                    if ui
-                        .button(toggle_lbl)
-                        .on_hover_text(s.toggle_panel_tooltip)
-                        .clicked()
-                    {
-                        self.show_panel = !self.show_panel;
-                    }
-                    if ui.button(s.licenses_button).clicked() {
-                        self.show_licenses = !self.show_licenses;
-                    }
-                    egui::ComboBox::from_id_salt("lang")
-                        .width(46.0)
-                        .selected_text(self.lang.code())
-                        .show_ui(ui, |ui| {
-                            for l in Lang::ALL {
-                                ui.selectable_value(
-                                    &mut self.lang,
-                                    l,
-                                    format!("{} – {}", l.code(), l.native_name()),
-                                );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("⋯", |ui| {
+                            ui.set_min_width(190.0);
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(self.zoom_fit, s.zoom_fit).clicked() {
+                                    self.reset_view();
+                                }
+                                if ui
+                                    .selectable_label(
+                                        !self.zoom_fit && (self.zoom_scale - 1.0).abs() < 1e-3,
+                                        "1:1",
+                                    )
+                                    .clicked()
+                                {
+                                    self.zoom_fit = false;
+                                    self.zoom_scale = 1.0;
+                                    self.pan = Vec2::ZERO;
+                                }
+                                if ui.button("−").clicked() {
+                                    self.zoom_fit = false;
+                                    self.zoom_scale =
+                                        (self.zoom_scale / 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                                }
+                                if ui.button("+").clicked() {
+                                    self.zoom_fit = false;
+                                    self.zoom_scale =
+                                        (self.zoom_scale * 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                for l in Lang::ALL {
+                                    ui.selectable_value(&mut self.lang, l, l.code());
+                                }
+                            });
+                            ui.separator();
+                            if ui.button(s.licenses_button).clicked() {
+                                self.show_licenses = !self.show_licenses;
+                                ui.close();
                             }
                         })
                         .response
-                        .on_hover_text(s.lang_tooltip);
-                    if ui
-                        .selectable_label(self.show_shortcuts, "?")
-                        .on_hover_text(s.shortcuts_tooltip)
-                        .clicked()
-                    {
-                        self.show_shortcuts = !self.show_shortcuts;
+                        .on_hover_text(s.mobile_menu_tooltip);
+
+                        if ui
+                            .selectable_label(self.show_panel, s.mobile_info_button)
+                            .clicked()
+                        {
+                            self.show_panel = !self.show_panel;
+                        }
+                    });
+                });
+
+                // Row 2: Full-width view-mode selector + Hold-to-Peek Orig button
+                ui.horizontal(|ui| {
+                    let avail = ui.available_width();
+                    let combo_w = (avail - 64.0).max(120.0);
+                    self.render_view_mode_combo(ui, combo_w);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_peek = self.image.is_some() && self.mode != ViewMode::Sdr;
+                        let resp = ui
+                            .add_enabled(can_peek, egui::Button::new(s.mobile_orig_peek))
+                            .on_hover_text(s.mobile_orig_peek_tooltip);
+                        self.touch_peek_original = can_peek && resp.is_pointer_button_down_on();
+                    });
+                });
+
+                // Row 3 (only while loading / analyzing / rendering): full-width sleek progress bar
+                if let Some(prog) = &self.progress {
+                    let (label, frac) = prog
+                        .lock()
+                        .map(|p| (p.label.clone(), p.frac))
+                        .unwrap_or_else(|_| (String::new(), 0.0));
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .text(label),
+                    );
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    let ctx = ui.ctx().clone();
+                    if ui.button(s.open_file).clicked() {
+                        self.open_dialog(&ctx);
                     }
-                    if let Some(prog) = &self.progress {
-                        let (label, frac) = prog
-                            .lock()
-                            .map(|p| (p.label.clone(), p.frac))
-                            .unwrap_or_else(|_| (String::new(), 0.0));
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(150.0)
-                                .text(label),
+                    if ui.button(s.load_sample).clicked() {
+                        self.open_bytes(
+                            &ctx,
+                            s.embedded_sample_name,
+                            include_bytes!("../samples/embedded_sample.jpg").to_vec(),
                         );
                     }
-                });
-            });
 
-            if self.show_shortcuts {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    for item in [
-                        s.shortcuts_views,
-                        s.shortcuts_ctrl_orig,
-                        s.shortcuts_zoom_pan,
-                        s.shortcuts_pin,
-                        s.shortcuts_nav_panel,
-                    ] {
-                        ui.label(egui::RichText::new(item).small().monospace().weak());
-                        ui.separator();
+                    // Desktop sibling navigation (‹ file (2/6) ›) when opened from a folder.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.siblings.len() > 1 {
+                        if ui
+                            .small_button("‹")
+                            .on_hover_text(s.prev_file_tooltip)
+                            .clicked()
+                        {
+                            self.step_sibling(&ctx, -1);
+                        }
+                        if let Some(idx) = self.sibling_idx {
+                            ui.label(
+                                egui::RichText::new(format!("{}/{}", idx + 1, self.siblings.len()))
+                                    .monospace()
+                                    .weak(),
+                            );
+                        }
+                        if ui
+                            .small_button("›")
+                            .on_hover_text(s.next_file_tooltip)
+                            .clicked()
+                        {
+                            self.step_sibling(&ctx, 1);
+                        }
                     }
+
+                    ui.separator();
+
+                    // Grouped view-mode selector with 1..9 shortcut indices.
+                    ui.label(s.view_label);
+                    self.render_view_mode_combo(ui, 235.0);
+
+                    // Compact direct Zoom controls: [Fit] [1:1] [-] 100% [+]
+                    if ui.selectable_label(self.zoom_fit, s.zoom_fit).clicked() {
+                        self.reset_view();
+                    }
+                    if ui
+                        .selectable_label(
+                            !self.zoom_fit && (self.zoom_scale - 1.0).abs() < 1e-3,
+                            "1:1",
+                        )
+                        .clicked()
+                    {
+                        self.zoom_fit = false;
+                        self.zoom_scale = 1.0;
+                        self.pan = Vec2::ZERO;
+                    }
+                    if ui.small_button("−").clicked() {
+                        self.zoom_fit = false;
+                        self.zoom_scale = (self.zoom_scale / 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                    }
+                    let pct_text = if self.zoom_fit {
+                        s.zoom_fit.to_string()
+                    } else {
+                        format!("{:.0}%", self.zoom_scale * 100.0)
+                    };
+                    ui.label(egui::RichText::new(pct_text).monospace());
+                    if ui.small_button("+").clicked() {
+                        self.zoom_fit = false;
+                        self.zoom_scale = (self.zoom_scale * 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                    }
+
+                    // Right-aligned utilities: Panel toggle, Licenses, Language, Shortcuts, Progress.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_lbl = if self.show_panel { "⇥" } else { "⇤" };
+                        if ui
+                            .button(toggle_lbl)
+                            .on_hover_text(s.toggle_panel_tooltip)
+                            .clicked()
+                        {
+                            self.show_panel = !self.show_panel;
+                        }
+                        if ui.button(s.licenses_button).clicked() {
+                            self.show_licenses = !self.show_licenses;
+                        }
+                        egui::ComboBox::from_id_salt("lang")
+                            .width(46.0)
+                            .selected_text(self.lang.code())
+                            .show_ui(ui, |ui| {
+                                for l in Lang::ALL {
+                                    ui.selectable_value(
+                                        &mut self.lang,
+                                        l,
+                                        format!("{} – {}", l.code(), l.native_name()),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(s.lang_tooltip);
+                        if ui
+                            .selectable_label(self.show_shortcuts, "?")
+                            .on_hover_text(s.shortcuts_tooltip)
+                            .clicked()
+                        {
+                            self.show_shortcuts = !self.show_shortcuts;
+                        }
+                        if let Some(prog) = &self.progress {
+                            let (label, frac) = prog
+                                .lock()
+                                .map(|p| (p.label.clone(), p.frac))
+                                .unwrap_or_else(|_| (String::new(), 0.0));
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(150.0)
+                                    .text(label),
+                            );
+                        }
+                    });
                 });
+
+                if self.show_shortcuts {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for item in [
+                            s.shortcuts_views,
+                            s.shortcuts_ctrl_orig,
+                            s.shortcuts_zoom_pan,
+                            s.shortcuts_pin,
+                            s.shortcuts_nav_panel,
+                        ] {
+                            ui.label(egui::RichText::new(item).small().monospace().weak());
+                            ui.separator();
+                        }
+                    });
+                }
             }
         });
 
         // === BOTTOM TECHNICAL STATUS BAR (always visible, monospace) ===
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let left_text = match &self.image {
-                    Some(img) => {
-                        let name = self
-                            .path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| s.no_file_short.to_string());
-                        let kb = img.file_bytes as f64 / 1024.0;
-                        if let Some(pct) = img.gain_map_size_percent() {
-                            format!("{name} · {kb:.1} KB (Gain Map +{pct:.1} %)")
+            if is_compact {
+                ui.horizontal(|ui| {
+                    if let (Some(_), Some(pi)) = (self.pinned, &active_pi) {
+                        let gamut_tag = if pi.is_wide_gamut {
+                            format!(
+                                "{} +{:.0}%",
+                                pi.gamut_primaries.short_label(),
+                                pi.wide_gamut_excess * 100.0
+                            )
                         } else {
-                            format!("{name} · {kb:.1} KB")
-                        }
-                    }
-                    None => self.status.format(lang),
-                };
-                ui.label(egui::RichText::new(left_text).small().monospace());
-
-                if let Some(pi) = &active_pi {
-                    ui.separator();
-                    let pin_mark = if self.pinned.is_some() { "● " } else { "" };
-                    let gamut_tag = if pi.is_wide_gamut {
-                        format!(
-                            "{} +{:.0}%",
-                            pi.gamut_primaries.short_label(),
-                            pi.wide_gamut_excess * 100.0
-                        )
-                    } else {
-                        "sRGB".to_string()
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{pin_mark}XY ({}, {}) · HDR {:.0} cd/m² ({:+.2} EV) · {gamut_tag}",
-                            pi.x, pi.y, pi.hdr_nits, pi.hdr_log2_lum
-                        ))
-                        .small()
-                        .monospace(),
-                    );
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let filter_name = if !self.zoom_fit && self.zoom_scale >= NEAREST_ZOOM_THRESHOLD
-                    {
-                        s.status_filter_nearest
-                    } else {
-                        s.status_filter_linear
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("{filter_name} · {}", s.status_ctrl_hint))
+                            "sRGB".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "● ({},{}) · {:.0} cd/m² ({:+.1} EV) · {gamut_tag}",
+                                pi.x, pi.y, pi.hdr_nits, pi.hdr_log2_lum
+                            ))
                             .small()
-                            .monospace()
-                            .weak(),
-                    );
+                            .monospace(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                self.pinned = None;
+                            }
+                        });
+                    } else if let Some(img) = &self.image {
+                        let (w, h) = img.base.dimensions();
+                        let summary = if let Some(a) = &self.analysis {
+                            format!(
+                                "{} · {w}×{h} · HDR {:.0}% · WG {:.0}%",
+                                img.format,
+                                a.hdr_pixel_percent(),
+                                a.wide_gamut_pixel_percent()
+                            )
+                        } else if self.analyze_pending {
+                            format!("{} · {w}×{h} · {}", img.format, s.progress_analyzing)
+                        } else {
+                            format!("{} · {w}×{h}", img.format)
+                        };
+                        if ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(summary).small().monospace())
+                                    .sense(Sense::click()),
+                            )
+                            .clicked()
+                        {
+                            self.show_panel = !self.show_panel;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(self.status.format(lang))
+                                .small()
+                                .monospace(),
+                        );
+                    }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    let left_text = match &self.image {
+                        Some(img) => {
+                            let name = self
+                                .path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| s.no_file_short.to_string());
+                            let kb = img.file_bytes as f64 / 1024.0;
+                            if let Some(pct) = img.gain_map_size_percent() {
+                                format!("{name} · {kb:.1} KB (Gain Map +{pct:.1} %)")
+                            } else {
+                                format!("{name} · {kb:.1} KB")
+                            }
+                        }
+                        None => self.status.format(lang),
+                    };
+                    ui.label(egui::RichText::new(left_text).small().monospace());
+
+                    if let Some(pi) = &active_pi {
+                        ui.separator();
+                        let pin_mark = if self.pinned.is_some() { "● " } else { "" };
+                        let gamut_tag = if pi.is_wide_gamut {
+                            format!(
+                                "{} +{:.0}%",
+                                pi.gamut_primaries.short_label(),
+                                pi.wide_gamut_excess * 100.0
+                            )
+                        } else {
+                            "sRGB".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{pin_mark}XY ({}, {}) · HDR {:.0} cd/m² ({:+.2} EV) · {gamut_tag}",
+                                pi.x, pi.y, pi.hdr_nits, pi.hdr_log2_lum
+                            ))
+                            .small()
+                            .monospace(),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let filter_name =
+                            if !self.zoom_fit && self.zoom_scale >= NEAREST_ZOOM_THRESHOLD {
+                                s.status_filter_nearest
+                            } else {
+                                s.status_filter_linear
+                            };
+                        ui.label(
+                            egui::RichText::new(format!("{filter_name} · {}", s.status_ctrl_hint))
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                    });
+                });
+            }
         });
 
-        // === RIGHT INSPECTOR PANEL (resizable within sane bounds, toggleable with Tab) ===
+        // === INSPECTOR PANEL (Desktop: right side panel | Mobile: resizable bottom sheet) ===
         if self.show_panel {
-            egui::Panel::right("info")
-                .default_size(400.0)
-                .size_range(340.0..=560.0)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            if let Some(img) = &self.image {
-                                let (w, h) = img.base.dimensions();
-                                // Compact technical summary tags + Copy Report button.
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new(&img.format).monospace().strong());
-                                    ui.label(
-                                        egui::RichText::new(format!("· {w}×{h}")).monospace(),
-                                    );
-                                    if img.metadata.is_some() {
-                                        let ch = if img
-                                            .metadata
-                                            .as_ref()
-                                            .is_some_and(|m| m.multichannel)
-                                        {
+            let mut close_sheet = false;
+            let show_inspector = |ui: &mut egui::Ui| {
+                if is_compact {
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(s.mobile_info_button).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("✕").clicked() {
+                                close_sheet = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        if let Some(img) = &self.image {
+                            let (w, h) = img.base.dimensions();
+                            // Compact technical summary tags + Copy Report button.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(&img.format).monospace().strong());
+                                ui.label(egui::RichText::new(format!("· {w}×{h}")).monospace());
+                                if img.metadata.is_some() {
+                                    let ch =
+                                        if img.metadata.as_ref().is_some_and(|m| m.multichannel) {
                                             "3ch"
                                         } else {
                                             "1ch"
                                         };
-                                        ui.colored_label(
-                                            Color32::from_rgb(90, 220, 110),
-                                            egui::RichText::new(format!("· Gain Map {ch}"))
-                                                .monospace(),
-                                        );
-                                    } else {
-                                        ui.colored_label(
-                                            Color32::from_rgb(230, 100, 90),
-                                            egui::RichText::new("· SDR").monospace(),
-                                        );
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let now = ui.ctx().input(|i| i.time);
-                                            let is_copied =
-                                                self.copied_until.is_some_and(|t| now < t);
-                                            let btn_lbl = if is_copied {
-                                                s.copied_ok
-                                            } else {
-                                                s.copy_report
-                                            };
-                                            if let Some(a) = &self.analysis {
-                                                if ui
-                                                    .small_button(btn_lbl)
-                                                    .on_hover_text(s.copy_report_tooltip)
-                                                    .clicked()
+                                    ui.colored_label(
+                                        Color32::from_rgb(90, 220, 110),
+                                        egui::RichText::new(format!("· Gain Map {ch}")).monospace(),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 100, 90),
+                                        egui::RichText::new("· SDR").monospace(),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let now = ui.ctx().input(|i| i.time);
+                                        let is_copied = self.copied_until.is_some_and(|t| now < t);
+                                        let btn_lbl = if is_copied {
+                                            s.copied_ok
+                                        } else {
+                                            s.copy_report
+                                        };
+                                        if let Some(a) = &self.analysis {
+                                            if ui
+                                                .small_button(btn_lbl)
+                                                .on_hover_text(s.copy_report_tooltip)
+                                                .clicked()
+                                            {
+                                                let report = Self::format_clipboard_report(
+                                                    img,
+                                                    a,
+                                                    active_pi.as_ref(),
+                                                );
+                                                ui.ctx().copy_text(report);
+                                                self.copied_until = Some(now + 1.5);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(cs) = &img.color_space {
+                                let cs_line = match &img.alt_color_space {
+                                    Some(acs) if acs != cs => format!("{cs}  →  {acs}"),
+                                    _ => cs.clone(),
+                                };
+                                ui.label(egui::RichText::new(cs_line).small().weak());
+                            }
+                            if let Some(m) = &img.metadata {
+                                if img.gain_map.is_none() {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 180, 60),
+                                        s.gainmap_meta_only,
+                                    );
+                                }
+                                if m.base_rendition_is_hdr {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 180, 60),
+                                        s.base_rendition_is_hdr_note,
+                                    );
+                                }
+                            }
+
+                            ui.add_space(2.0);
+                            egui::CollapsingHeader::new(s.details_header)
+                                .id_salt("sec_details")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("meta")
+                                        .num_columns(2)
+                                        .spacing([12.0, 4.0])
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            ui.label(s.detail_format);
+                                            ui.label(egui::RichText::new(&img.format).monospace());
+                                            ui.end_row();
+                                            if let Some(cs) = &img.color_space {
+                                                ui.label(s.detail_color_space);
+                                                ui.label(cs);
+                                                ui.end_row();
+                                            }
+                                            if let Some(acs) = &img.alt_color_space {
+                                                if img.color_space.as_deref() != Some(acs.as_str())
                                                 {
-                                                    let report = Self::format_clipboard_report(
-                                                        img,
-                                                        a,
-                                                        active_pi.as_ref(),
-                                                    );
-                                                    ui.ctx().copy_text(report);
-                                                    self.copied_until = Some(now + 1.5);
+                                                    ui.label(s.detail_hdr_color_space);
+                                                    ui.label(acs);
+                                                    ui.end_row();
                                                 }
                                             }
-                                        },
-                                    );
-                                });
-                                if let Some(cs) = &img.color_space {
-                                    let cs_line = match &img.alt_color_space {
-                                        Some(acs) if acs != cs => format!("{cs}  →  {acs}"),
-                                        _ => cs.clone(),
-                                    };
-                                    ui.label(egui::RichText::new(cs_line).small().weak());
-                                }
-                                if let Some(m) = &img.metadata {
-                                    if img.gain_map.is_none() {
-                                        ui.colored_label(
-                                            Color32::from_rgb(230, 180, 60),
-                                            s.gainmap_meta_only,
-                                        );
-                                    }
-                                    if m.base_rendition_is_hdr {
-                                        ui.colored_label(
-                                            Color32::from_rgb(230, 180, 60),
-                                            s.base_rendition_is_hdr_note,
-                                        );
-                                    }
-                                }
-
-                                ui.add_space(2.0);
-                                egui::CollapsingHeader::new(s.details_header)
-                                    .id_salt("sec_details")
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("meta")
-                                            .num_columns(2)
-                                            .spacing([12.0, 4.0])
-                                            .striped(true)
-                                            .show(ui, |ui| {
-                                                ui.label(s.detail_format);
-                                                ui.label(
-                                                    egui::RichText::new(&img.format).monospace(),
-                                                );
-                                                ui.end_row();
-                                                if let Some(cs) = &img.color_space {
-                                                    ui.label(s.detail_color_space);
-                                                    ui.label(cs);
-                                                    ui.end_row();
-                                                }
-                                                if let Some(acs) = &img.alt_color_space {
-                                                    if img.color_space.as_deref()
-                                                        != Some(acs.as_str())
-                                                    {
-                                                        ui.label(s.detail_hdr_color_space);
-                                                        ui.label(acs);
-                                                        ui.end_row();
-                                                    }
-                                                }
-                                                ui.label(s.detail_image_size);
-                                                ui.label(
-                                                    egui::RichText::new(format!("{w} × {h} px"))
-                                                        .monospace(),
-                                                );
-                                                ui.end_row();
-                                                if let Some(m) = &img.metadata {
-                                                    ui.label(s.detail_gm_channels);
-                                                    ui.label(if m.multichannel {
-                                                        s.gm_channels_3
-                                                    } else {
-                                                        s.gm_channels_1
-                                                    });
-                                                    ui.end_row();
-                                                }
-                                                if let Some(g) = &img.gain_map {
-                                                    ui.label(s.detail_gm_native);
-                                                    let ratio = if g.native_width > 0 {
-                                                        w as f32 / g.native_width as f32
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{} × {} px (1:{:.2})",
-                                                            g.native_width, g.native_height, ratio
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                                if let Some(n) = img.gain_map_bytes {
-                                                    ui.label(s.detail_gm_compressed);
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{n} {} ({:.1} KB)",
-                                                            s.bytes_unit,
-                                                            n as f64 / 1024.0
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                                if let Some(p) = img.gain_map_size_percent() {
-                                                    ui.label(s.detail_file_larger);
-                                                    ui.label(
-                                                        egui::RichText::new(format!("+{p:.1} %"))
-                                                            .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                                for (k, v) in &img.raw_meta {
-                                                    if k == "hdrgm:HDRCapacityMax"
-                                                        || k == "hdrgm:HDRCapacityMin"
-                                                    {
-                                                        continue;
-                                                    }
-                                                    ui.label(k);
-                                                    ui.label(egui::RichText::new(v).monospace());
-                                                    ui.end_row();
-                                                }
-                                                if let Some(m) = &img.metadata {
-                                                    let (cmin, cmax) = analyze::capacity_nits(m);
-                                                    ui.label("HDRCapacityMax");
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{:.3} log2 ≈ {:.0} cd/m²",
-                                                            m.hdr_capacity_max, cmax
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                    ui.label("HDRCapacityMin");
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{:.3} log2 ≈ {:.0} cd/m²",
-                                                            m.hdr_capacity_min, cmin
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-
-                                if let Some(a) = &self.analysis {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new(
-                                        egui::RichText::new(s.sec_analysis).heading(),
-                                    )
-                                    .id_salt("sec_analysis")
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("analysis_grid")
-                                            .num_columns(2)
-                                            .spacing([12.0, 4.0])
-                                            .striped(true)
-                                            .show(ui, |ui| {
-                                                ui.label(s.hdr_pixels_label);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{:.1} % ({} px)",
-                                                        a.hdr_pixel_percent(),
-                                                        a.hdr_pixel_count
-                                                    ))
+                                            ui.label(s.detail_image_size);
+                                            ui.label(
+                                                egui::RichText::new(format!("{w} × {h} px"))
                                                     .monospace(),
-                                                );
-                                                ui.end_row();
-
-                                                ui.label(s.wg_pixels_label);
-                                                let wg_val = if a.hdr_and_wide_gamut_count > 0 {
-                                                    format!(
-                                                        "{:.1} % ({} px, {} {} HDR)",
-                                                        a.wide_gamut_pixel_percent(),
-                                                        a.wide_gamut_pixel_count,
-                                                        s.of_which_hdr,
-                                                        a.hdr_and_wide_gamut_count
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{:.1} % ({} px)",
-                                                        a.wide_gamut_pixel_percent(),
-                                                        a.wide_gamut_pixel_count
-                                                    )
-                                                };
-                                                ui.label(egui::RichText::new(wg_val).monospace());
-                                                ui.end_row();
-
-                                                ui.label(s.analysis_peak);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{:.0} cd/m² ({:+.2} EV)",
-                                                        a.max_nits(),
-                                                        a.max_hdr_log2_lum
-                                                    ))
-                                                    .monospace(),
-                                                );
-                                                ui.end_row();
-
-                                                ui.label(s.analysis_percentiles);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{:.0} / {:.0} cd/m²",
-                                                        a.p999_nits(),
-                                                        a.p99_nits()
-                                                    ))
-                                                    .monospace(),
-                                                );
-                                                ui.end_row();
-
-                                                if let Some(m) = &img.metadata {
-                                                    if m.hdr_capacity_max > 0.01 {
-                                                        let used = (a.max_hdr_log2_lum.max(0.0)
-                                                            / m.hdr_capacity_max
-                                                            * 100.0)
-                                                            .clamp(0.0, 999.0);
-                                                        ui.label(s.headroom_usage_label);
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{:.0} % ({:+.2} / {:+.2} EV)",
-                                                                used,
-                                                                a.max_hdr_log2_lum.max(0.0),
-                                                                m.hdr_capacity_max
-                                                            ))
-                                                            .monospace(),
-                                                        );
-                                                        ui.end_row();
-                                                    }
-                                                }
-
-                                                let mean_g = a.mean_log2_gain() as f32;
-                                                ui.label(s.analysis_gain_stats);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{:+.2} / {:+.2} / {:+.2} EV",
-                                                        a.min_log2_gain, mean_g, a.max_log2_gain
-                                                    ))
-                                                    .monospace(),
-                                                );
-                                                ui.end_row();
-
-                                                if img.gain_map.is_some() {
-                                                    ui.label(s.gm_range_label);
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{}..{} ({}) · {SDR_WHITE_NITS:.0} cd/m²",
-                                                            a.gain_sample_min,
-                                                            a.gain_sample_max,
-                                                            s.of_255
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                } else {
-                                                    ui.label(s.ref_sdr_white_label);
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{SDR_WHITE_NITS:.0} cd/m²"
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new(
-                                        egui::RichText::new(s.sec_histograms).heading(),
-                                    )
-                                    .id_salt("sec_histograms")
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        hist_widget::histogram(
-                                            ui,
-                                            s.hist_sdr_title,
-                                            &a.sdr_hist,
-                                            0.0,
-                                            255.0,
-                                            s.hist_sdr_min,
-                                            s.hist_sdr_max,
-                                            Color32::from_rgb(120, 170, 255),
-                                            None,
-                                            active_pi.as_ref().map(|p| p.sdr_luma8 as f32),
-                                            HistKind::SdrLuma,
-                                            lang,
-                                        );
-                                        ui.add_space(4.0);
-                                        hist_widget::histogram(
-                                            ui,
-                                            s.hist_hdr_title,
-                                            &a.hdr_hist,
-                                            a.hdr_axis_min,
-                                            a.hdr_axis_max,
-                                            s.hist_black,
-                                            &format!("{:+.2} log2", a.hdr_axis_max),
-                                            Color32::from_rgb(255, 170, 60),
-                                            Some(0.0),
-                                            active_pi.as_ref().map(|p| p.hdr_log2_lum),
-                                            HistKind::HdrLog2,
-                                            lang,
-                                        );
-                                        if img.gain_map.is_some() {
-                                            let (gmin, gmax) = img
-                                                .metadata
-                                                .as_ref()
-                                                .map(|m| m.gain_range_all())
-                                                .unwrap_or((0.0, 0.0));
-                                            ui.add_space(4.0);
-                                            hist_widget::histogram(
-                                                ui,
-                                                s.hist_gm_title,
-                                                &a.gain_hist,
-                                                0.0,
-                                                255.0,
-                                                &format!("0 ({gmin:+.2} EV)"),
-                                                &format!("255 ({gmax:+.2} EV)"),
-                                                Color32::from_rgb(120, 220, 150),
-                                                None,
-                                                active_pi.as_ref().and_then(|p| {
-                                                    p.gain_sample.map(|gs| gs as f32)
-                                                }),
-                                                HistKind::GainSample { gmin, gmax },
-                                                lang,
                                             );
-                                        }
-                                    });
+                                            ui.end_row();
+                                            if let Some(m) = &img.metadata {
+                                                ui.label(s.detail_gm_channels);
+                                                ui.label(if m.multichannel {
+                                                    s.gm_channels_3
+                                                } else {
+                                                    s.gm_channels_1
+                                                });
+                                                ui.end_row();
+                                            }
+                                            if let Some(g) = &img.gain_map {
+                                                ui.label(s.detail_gm_native);
+                                                let ratio = if g.native_width > 0 {
+                                                    w as f32 / g.native_width as f32
+                                                } else {
+                                                    1.0
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} × {} px (1:{:.2})",
+                                                        g.native_width, g.native_height, ratio
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                            if let Some(n) = img.gain_map_bytes {
+                                                ui.label(s.detail_gm_compressed);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{n} {} ({:.1} KB)",
+                                                        s.bytes_unit,
+                                                        n as f64 / 1024.0
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                            if let Some(p) = img.gain_map_size_percent() {
+                                                ui.label(s.detail_file_larger);
+                                                ui.label(
+                                                    egui::RichText::new(format!("+{p:.1} %"))
+                                                        .monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                            for (k, v) in &img.raw_meta {
+                                                if k == "hdrgm:HDRCapacityMax"
+                                                    || k == "hdrgm:HDRCapacityMin"
+                                                {
+                                                    continue;
+                                                }
+                                                ui.label(k);
+                                                ui.label(egui::RichText::new(v).monospace());
+                                                ui.end_row();
+                                            }
+                                            if let Some(m) = &img.metadata {
+                                                let (cmin, cmax) = analyze::capacity_nits(m);
+                                                ui.label("HDRCapacityMax");
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{:.3} log2 ≈ {:.0} cd/m²",
+                                                        m.hdr_capacity_max, cmax
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                                ui.label("HDRCapacityMin");
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{:.3} log2 ≈ {:.0} cd/m²",
+                                                        m.hdr_capacity_min, cmin
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
 
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new(
-                                        egui::RichText::new(s.sec_cie).heading(),
-                                    )
-                                    .id_salt("sec_cie")
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        hist_widget::cie_chromaticity_diagram(
-                                            ui,
-                                            &a.cie_grid,
-                                            a.gamut_primaries,
-                                            active_pi.as_ref().and_then(|p| p.base_cie_xy),
-                                            active_pi.as_ref().and_then(|p| p.hdr_cie_xy),
-                                            lang,
-                                        );
-                                    });
-                                }
-
-                                // Fixed-height Monospace Pixel Inspector (never jumps on mouse-leave).
+                            if let Some(a) = &self.analysis {
                                 ui.add_space(4.0);
                                 ui.separator();
                                 egui::CollapsingHeader::new(
-                                    egui::RichText::new(s.sec_hover).heading(),
+                                    egui::RichText::new(s.sec_analysis).heading(),
                                 )
+                                .id_salt("sec_analysis")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("analysis_grid")
+                                        .num_columns(2)
+                                        .spacing([12.0, 4.0])
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            ui.label(s.hdr_pixels_label);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.1} % ({} px)",
+                                                    a.hdr_pixel_percent(),
+                                                    a.hdr_pixel_count
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(s.wg_pixels_label);
+                                            let wg_val = if a.hdr_and_wide_gamut_count > 0 {
+                                                format!(
+                                                    "{:.1} % ({} px, {} {} HDR)",
+                                                    a.wide_gamut_pixel_percent(),
+                                                    a.wide_gamut_pixel_count,
+                                                    s.of_which_hdr,
+                                                    a.hdr_and_wide_gamut_count
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{:.1} % ({} px)",
+                                                    a.wide_gamut_pixel_percent(),
+                                                    a.wide_gamut_pixel_count
+                                                )
+                                            };
+                                            ui.label(egui::RichText::new(wg_val).monospace());
+                                            ui.end_row();
+
+                                            ui.label(s.analysis_peak);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0} cd/m² ({:+.2} EV)",
+                                                    a.max_nits(),
+                                                    a.max_hdr_log2_lum
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(s.analysis_percentiles);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0} / {:.0} cd/m²",
+                                                    a.p999_nits(),
+                                                    a.p99_nits()
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.end_row();
+
+                                            if let Some(m) = &img.metadata {
+                                                if m.hdr_capacity_max > 0.01 {
+                                                    let used = (a.max_hdr_log2_lum.max(0.0)
+                                                        / m.hdr_capacity_max
+                                                        * 100.0)
+                                                        .clamp(0.0, 999.0);
+                                                    ui.label(s.headroom_usage_label);
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{:.0} % ({:+.2} / {:+.2} EV)",
+                                                            used,
+                                                            a.max_hdr_log2_lum.max(0.0),
+                                                            m.hdr_capacity_max
+                                                        ))
+                                                        .monospace(),
+                                                    );
+                                                    ui.end_row();
+                                                }
+                                            }
+
+                                            let mean_g = a.mean_log2_gain() as f32;
+                                            ui.label(s.analysis_gain_stats);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:+.2} / {:+.2} / {:+.2} EV",
+                                                    a.min_log2_gain, mean_g, a.max_log2_gain
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.end_row();
+
+                                            if img.gain_map.is_some() {
+                                                ui.label(s.gm_range_label);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}..{} ({}) · {SDR_WHITE_NITS:.0} cd/m²",
+                                                        a.gain_sample_min,
+                                                        a.gain_sample_max,
+                                                        s.of_255
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                            } else {
+                                                ui.label(s.ref_sdr_white_label);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{SDR_WHITE_NITS:.0} cd/m²"
+                                                    ))
+                                                    .monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+
+                                ui.add_space(4.0);
+                                ui.separator();
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(s.sec_histograms).heading(),
+                                )
+                                .id_salt("sec_histograms")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    hist_widget::histogram(
+                                        ui,
+                                        s.hist_sdr_title,
+                                        &a.sdr_hist,
+                                        0.0,
+                                        255.0,
+                                        s.hist_sdr_min,
+                                        s.hist_sdr_max,
+                                        Color32::from_rgb(120, 170, 255),
+                                        None,
+                                        active_pi.as_ref().map(|p| p.sdr_luma8 as f32),
+                                        HistKind::SdrLuma,
+                                        lang,
+                                    );
+                                    ui.add_space(4.0);
+                                    hist_widget::histogram(
+                                        ui,
+                                        s.hist_hdr_title,
+                                        &a.hdr_hist,
+                                        a.hdr_axis_min,
+                                        a.hdr_axis_max,
+                                        s.hist_black,
+                                        &format!("{:+.2} log2", a.hdr_axis_max),
+                                        Color32::from_rgb(255, 170, 60),
+                                        Some(0.0),
+                                        active_pi.as_ref().map(|p| p.hdr_log2_lum),
+                                        HistKind::HdrLog2,
+                                        lang,
+                                    );
+                                    if img.gain_map.is_some() {
+                                        let (gmin, gmax) = img
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.gain_range_all())
+                                            .unwrap_or((0.0, 0.0));
+                                        ui.add_space(4.0);
+                                        hist_widget::histogram(
+                                            ui,
+                                            s.hist_gm_title,
+                                            &a.gain_hist,
+                                            0.0,
+                                            255.0,
+                                            &format!("0 ({gmin:+.2} EV)"),
+                                            &format!("255 ({gmax:+.2} EV)"),
+                                            Color32::from_rgb(120, 220, 150),
+                                            None,
+                                            active_pi
+                                                .as_ref()
+                                                .and_then(|p| p.gain_sample.map(|gs| gs as f32)),
+                                            HistKind::GainSample { gmin, gmax },
+                                            lang,
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+                                ui.separator();
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(s.sec_cie).heading(),
+                                )
+                                .id_salt("sec_cie")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    hist_widget::cie_chromaticity_diagram(
+                                        ui,
+                                        &a.cie_grid,
+                                        a.gamut_primaries,
+                                        active_pi.as_ref().and_then(|p| p.base_cie_xy),
+                                        active_pi.as_ref().and_then(|p| p.hdr_cie_xy),
+                                        lang,
+                                    );
+                                });
+                            } else if self.analyze_pending {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(egui::RichText::new(s.progress_analyzing).weak());
+                                });
+                            }
+
+                            // Fixed-height Monospace Pixel Inspector (never jumps on mouse-leave).
+                            ui.add_space(4.0);
+                            ui.separator();
+                            egui::CollapsingHeader::new(egui::RichText::new(s.sec_hover).heading())
                                 .id_salt("sec_hover")
                                 .default_open(true)
                                 .show(ui, |ui| {
@@ -1396,7 +1756,9 @@ impl eframe::App for HdrViewerApp {
                                                 self.pinned = None;
                                             }
                                         } else {
-                                            ui.label(egui::RichText::new(s.pin_hint).small().weak());
+                                            ui.label(
+                                                egui::RichText::new(s.pin_hint).small().weak(),
+                                            );
                                         }
                                     });
                                     egui::Grid::new("hover")
@@ -1404,7 +1766,8 @@ impl eframe::App for HdrViewerApp {
                                         .spacing([12.0, 4.0])
                                         .striped(true)
                                         .show(ui, |ui| {
-                                            let dash = || egui::RichText::new("—").monospace().weak();
+                                            let dash =
+                                                || egui::RichText::new("—").monospace().weak();
                                             ui.label(s.hover_coord);
                                             match &active_pi {
                                                 Some(pi) => ui.label(
@@ -1583,44 +1946,60 @@ impl eframe::App for HdrViewerApp {
                                         });
                                 });
 
-                                if let Some(raw) = &img.iso21496_raw {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new(format!(
-                                        "{}, {} {})",
-                                        s.iso_raw_prefix,
-                                        raw.len(),
-                                        s.bytes_unit
-                                    ))
-                                    .id_salt("sec_iso_raw")
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        let hex: String = raw
-                                            .iter()
-                                            .take(64)
-                                            .map(|b| format!("{b:02x}"))
-                                            .collect::<Vec<_>>()
-                                            .join(" ");
-                                        ui.label(
-                                            egui::RichText::new(if raw.len() > 64 {
-                                                format!("{hex} …")
-                                            } else {
-                                                hex
-                                            })
-                                            .monospace()
-                                            .small(),
-                                        );
-                                    });
-                                }
-                            } else {
-                                ui.label(s.empty_panel_title);
-                                ui.label(s.empty_panel_hint);
+                            if let Some(raw) = &img.iso21496_raw {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                egui::CollapsingHeader::new(format!(
+                                    "{}, {} {})",
+                                    s.iso_raw_prefix,
+                                    raw.len(),
+                                    s.bytes_unit
+                                ))
+                                .id_salt("sec_iso_raw")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let hex: String = raw
+                                        .iter()
+                                        .take(64)
+                                        .map(|b| format!("{b:02x}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    ui.label(
+                                        egui::RichText::new(if raw.len() > 64 {
+                                            format!("{hex} …")
+                                        } else {
+                                            hex
+                                        })
+                                        .monospace()
+                                        .small(),
+                                    );
+                                });
                             }
-                        });
-                });
+                        } else {
+                            ui.label(s.empty_panel_title);
+                            ui.label(s.empty_panel_hint);
+                        }
+                    });
+            };
+            if is_compact {
+                let sheet_max = (screen_rect.height() * 0.78).max(200.0);
+                let sheet_def = (screen_rect.height() * 0.46).clamp(180.0, sheet_max);
+                egui::Panel::bottom("info_sheet")
+                    .default_size(sheet_def)
+                    .size_range(180.0..=sheet_max)
+                    .show(ui, show_inspector);
+            } else {
+                egui::Panel::right("info")
+                    .default_size(400.0)
+                    .size_range(340.0..=560.0)
+                    .show(ui, show_inspector);
+            }
+            if close_sheet {
+                self.show_panel = false;
+            }
         }
 
-        // === CENTRAL IMAGE VIEWPORT (cursor-centered wheel zoom, drag pan, click-to-pin) ===
+        // === CENTRAL IMAGE VIEWPORT (wheel & pinch zoom, pan, double-tap, click/tap-to-pin) ===
         egui::CentralPanel::default().show(ui, |ui| {
             let panel_rect = ui.max_rect();
             let dims = self.image.as_ref().map(|i| i.base.dimensions());
@@ -1629,10 +2008,10 @@ impl eframe::App for HdrViewerApp {
                 let eff_scale = self.effective_zoom(panel_rect.size(), w, h);
                 let want_nearest = eff_scale >= NEAREST_ZOOM_THRESHOLD;
 
-                // Hold Ctrl in any non-SDR view to instantaneously peek at the original image.
+                // Hold Ctrl (desktop) or the Orig button (mobile) to peek at the original image.
                 let peek_original = self.mode != ViewMode::Sdr
-                    && !ctx.egui_wants_keyboard_input()
-                    && ctx.input(|i| i.modifiers.ctrl);
+                    && (self.touch_peek_original
+                        || (!ctx.egui_wants_keyboard_input() && ctx.input(|i| i.modifiers.ctrl)));
                 let display_mode = if peek_original {
                     ViewMode::Sdr
                 } else {
@@ -1642,31 +2021,61 @@ impl eframe::App for HdrViewerApp {
                 if let Some(tex) = self.ensure_texture(&ctx, display_mode, want_nearest) {
                     let resp = ui.allocate_rect(panel_rect, Sense::click_and_drag());
 
-                    // Cursor-centered mouse-wheel zoom.
-                    if resp.hovered() {
-                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                        if scroll_y.abs() > 0.1 {
-                            let factor = (1.0022f32).powf(scroll_y);
-                            let new_scale = (eff_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                            if let Some(pointer) = resp.hover_pos() {
-                                let center = panel_rect.center();
-                                let img_rel = (pointer - (center + self.pan)) / eff_scale;
-                                self.pan = (pointer - center) - img_rel * new_scale;
-                            }
+                    // Multi-touch pinch-to-zoom & two-finger pan (takes priority over single drag).
+                    let multi = ctx.input(|i| i.multi_touch());
+                    if let Some(mt) = multi {
+                        if mt.num_touches >= 2 && panel_rect.contains(mt.center_pos) {
+                            let new_scale = (eff_scale * mt.zoom_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+                            let center = panel_rect.center();
+                            let img_rel = (mt.center_pos - (center + self.pan)) / eff_scale;
+                            self.pan = (mt.center_pos - center) - img_rel * new_scale
+                                + mt.translation_delta;
                             self.zoom_fit = false;
                             self.zoom_scale = new_scale;
                         }
-                    }
-
-                    // Drag-panning (left or middle mouse button).
-                    if resp.dragged_by(egui::PointerButton::Primary)
-                        || resp.dragged_by(egui::PointerButton::Middle)
-                    {
-                        if self.zoom_fit {
-                            self.zoom_scale = eff_scale;
-                            self.zoom_fit = false;
+                    } else {
+                        // Cursor-centered mouse-wheel zoom.
+                        if resp.hovered() {
+                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll_y.abs() > 0.1 {
+                                let factor = (1.0022f32).powf(scroll_y);
+                                let new_scale = (eff_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                                if let Some(pointer) = resp.hover_pos() {
+                                    let center = panel_rect.center();
+                                    let img_rel = (pointer - (center + self.pan)) / eff_scale;
+                                    self.pan = (pointer - center) - img_rel * new_scale;
+                                }
+                                self.zoom_fit = false;
+                                self.zoom_scale = new_scale;
+                            }
                         }
-                        self.pan += resp.drag_delta();
+
+                        // Single-finger / mouse drag-panning.
+                        if resp.dragged_by(egui::PointerButton::Primary)
+                            || resp.dragged_by(egui::PointerButton::Middle)
+                        {
+                            if self.zoom_fit {
+                                self.zoom_scale = eff_scale;
+                                self.zoom_fit = false;
+                            }
+                            self.pan += resp.drag_delta();
+                        }
+
+                        // Double-click / double-tap toggles Fit <-> 200 % centered at pointer.
+                        if resp.double_clicked_by(egui::PointerButton::Primary) {
+                            if self.zoom_fit || eff_scale < 1.8 {
+                                let new_scale = 2.0f32;
+                                if let Some(pointer) = resp.interact_pointer_pos() {
+                                    let center = panel_rect.center();
+                                    let img_rel = (pointer - (center + self.pan)) / eff_scale;
+                                    self.pan = (pointer - center) - img_rel * new_scale;
+                                }
+                                self.zoom_fit = false;
+                                self.zoom_scale = new_scale;
+                            } else {
+                                self.reset_view();
+                            }
+                        }
                     }
 
                     let scale = self.effective_zoom(panel_rect.size(), w, h);
@@ -1767,11 +2176,15 @@ impl eframe::App for HdrViewerApp {
                     );
                 }
 
-                // Floating color-scale / 3-class legend in the bottom-right corner.
-                if matches!(
-                    display_mode,
-                    ViewMode::OverlayColorScale | ViewMode::OverlayColorScaleAll
-                ) {
+                // Floating color-scale / 3-class legend in the bottom-right corner
+                // (hidden on compact screens while the bottom sheet is open so the image stays clear).
+                let show_legend = !(is_compact && self.show_panel);
+                if show_legend
+                    && matches!(
+                        display_mode,
+                        ViewMode::OverlayColorScale | ViewMode::OverlayColorScaleAll
+                    )
+                {
                     if let Some(img) = &self.image {
                         let (title, min_l, max_l) = match display_mode {
                             ViewMode::OverlayColorScale => {
@@ -1816,7 +2229,7 @@ impl eframe::App for HdrViewerApp {
                         };
                         hist_widget::color_scale_overlay(&ctx, panel_rect, title, &min_l, &max_l);
                     }
-                } else if display_mode == ViewMode::OverlayHdrAndGamut {
+                } else if show_legend && display_mode == ViewMode::OverlayHdrAndGamut {
                     if let Some(img) = &self.image {
                         hist_widget::hdr_gamut_legend_overlay(
                             &ctx,
@@ -1826,28 +2239,63 @@ impl eframe::App for HdrViewerApp {
                         );
                     }
                 }
+
+                // Centered loading overlay while reading/decoding a replacement image or rendering.
+                if self.load_pending || self.pending_render.is_some() {
+                    self.paint_loading_overlay(&ctx, panel_rect);
+                }
             } else if self.load_pending {
-                ui.centered_and_justified(|ui| {
-                    ui.add(egui::Spinner::new().size(40.0));
-                });
+                self.paint_loading_overlay(&ctx0, panel_rect);
             } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(s.empty_viewport_hint);
+                // Touch-friendly centered empty state with direct Open / Load Sample buttons.
+                ui.vertical_centered(|ui| {
+                    let top_pad = (panel_rect.height() * 0.34).max(24.0);
+                    ui.add_space(top_pad);
+                    ui.label(
+                        egui::RichText::new(if is_compact {
+                            s.empty_open_hint_touch
+                        } else {
+                            s.empty_viewport_hint
+                        })
+                        .weak(),
+                    );
+                    ui.add_space(12.0);
+                    ui.spacing_mut().interact_size.y = 34.0;
+                    ui.spacing_mut().button_padding = Vec2::new(14.0, 7.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = 240.0f32.min(ui.available_width());
+                        let pad = ((ui.available_width() - btn_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        let ctx = ui.ctx().clone();
+                        if ui.button(s.open_file).clicked() {
+                            self.open_dialog(&ctx);
+                        }
+                        if ui.button(s.load_sample).clicked() {
+                            self.open_bytes(
+                                &ctx,
+                                s.embedded_sample_name,
+                                include_bytes!("../samples/embedded_sample.jpg").to_vec(),
+                            );
+                        }
+                    });
                 });
             }
         });
 
-        // License window (full third-party licenses, copyrights & NOTICEs in licenses.txt)
+        // License window (clamped to screen bounds for mobile viewports)
         if self.show_licenses {
             static LICENSE_LINES: std::sync::OnceLock<Vec<&'static str>> =
                 std::sync::OnceLock::new();
             let all_lines =
                 LICENSE_LINES.get_or_init(|| include_str!("../licenses.txt").lines().collect());
 
+            let max_w = (screen_rect.width() - 16.0).max(260.0);
+            let max_h = (screen_rect.height() - 24.0).max(220.0);
             egui::Window::new(s.licenses_window_title)
                 .id(egui::Id::unique("licenses_window"))
                 .open(&mut self.show_licenses)
-                .default_size([720.0, 520.0])
+                .default_size([720.0f32.min(max_w), 520.0f32.min(max_h)])
+                .max_size([max_w, max_h])
                 .show(ui.ctx(), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(s.filter_label);

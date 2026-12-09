@@ -226,6 +226,14 @@ pub struct Strings {
     pub cie_in_p3: &'static str,
     pub cie_in_bt2020: &'static str,
     pub cie_outside_gamut: &'static str,
+
+    // Mobile / responsive UI & instant loading feedback
+    pub mobile_info_button: &'static str,
+    pub mobile_orig_peek: &'static str,
+    pub mobile_orig_peek_tooltip: &'static str,
+    pub mobile_menu_tooltip: &'static str,
+    pub progress_reading_prefix: &'static str,
+    pub empty_open_hint_touch: &'static str,
 }
 
 static DE: Strings = Strings {
@@ -362,6 +370,12 @@ static DE: Strings = Strings {
     cie_in_p3: "Display P3 (> sRGB)",
     cie_in_bt2020: "BT.2020 (> P3)",
     cie_outside_gamut: "ausserhalb BT.2020",
+    mobile_info_button: "Info",
+    mobile_orig_peek: "Orig",
+    mobile_orig_peek_tooltip: "Gedrückt halten für Originalbild (SDR)",
+    mobile_menu_tooltip: "Zoom, Sprache & Lizenzen",
+    progress_reading_prefix: "lese",
+    empty_open_hint_touch: "Bild wählen oder Beispiel laden, um Gain Map, HDR-Helligkeit und Farbraum zu analysieren.",
 };
 
 static EN: Strings = Strings {
@@ -498,6 +512,12 @@ static EN: Strings = Strings {
     cie_in_p3: "Display P3 (> sRGB)",
     cie_in_bt2020: "BT.2020 (> P3)",
     cie_outside_gamut: "outside BT.2020",
+    mobile_info_button: "Info",
+    mobile_orig_peek: "Orig",
+    mobile_orig_peek_tooltip: "Hold to peek at original SDR image",
+    mobile_menu_tooltip: "Zoom, language & licenses",
+    progress_reading_prefix: "reading",
+    empty_open_hint_touch: "Open an image or load the sample to inspect gain map, HDR luminance and gamut.",
 };
 
 static FR: Strings = Strings {
@@ -634,6 +654,12 @@ static FR: Strings = Strings {
     cie_in_p3: "Display P3 (> sRGB)",
     cie_in_bt2020: "BT.2020 (> P3)",
     cie_outside_gamut: "hors BT.2020",
+    mobile_info_button: "Infos",
+    mobile_orig_peek: "Orig",
+    mobile_orig_peek_tooltip: "Maintenir pour voir l'image SDR originale",
+    mobile_menu_tooltip: "Zoom, langue et licences",
+    progress_reading_prefix: "lecture",
+    empty_open_hint_touch: "Ouvrez une image ou chargez l'exemple pour analyser la gain map, la luminance HDR et le gamut.",
 };
 
 static IT: Strings = Strings {
@@ -770,6 +796,12 @@ static IT: Strings = Strings {
     cie_in_p3: "Display P3 (> sRGB)",
     cie_in_bt2020: "BT.2020 (> P3)",
     cie_outside_gamut: "fuori BT.2020",
+    mobile_info_button: "Info",
+    mobile_orig_peek: "Orig",
+    mobile_orig_peek_tooltip: "Tieni premuto per vedere l'originale SDR",
+    mobile_menu_tooltip: "Zoom, lingua e licenze",
+    progress_reading_prefix: "lettura",
+    empty_open_hint_touch: "Apri un'immagine o carica l'esempio per analizzare gain map, luminanza HDR e gamut.",
 };
 
 /// Return the static translation table for `lang`.

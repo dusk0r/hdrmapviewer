@@ -208,12 +208,17 @@ pub fn color_scale_overlay(
     min_label: &str,
     max_label: &str,
 ) {
-    let margin = 16.0;
-    let pad = 8.0;
+    let compact = panel_rect.width() < 520.0;
+    let margin = if compact { 8.0 } else { 16.0 };
+    let pad = if compact { 6.0 } else { 8.0 };
     let title_h = 14.0;
     let bar_h = 10.0;
     let label_h = 12.0;
-    let card_w = (panel_rect.width() - margin * 2.0).clamp(220.0, 340.0);
+    let card_w = if compact {
+        (panel_rect.width() - margin * 2.0).clamp(160.0, 230.0)
+    } else {
+        (panel_rect.width() - margin * 2.0).clamp(220.0, 340.0)
+    };
     let card_h = pad + title_h + 4.0 + bar_h + 4.0 + label_h + pad;
     let card = Rect::from_min_size(
         Pos2::new(
@@ -293,11 +298,16 @@ pub fn hdr_gamut_legend_overlay(
         (CLASS_HDR_AND_GAMUT_COLOR, s.legend_3class_both.to_string()),
     ];
 
-    let margin = 16.0;
-    let pad = 8.0;
+    let compact = panel_rect.width() < 520.0;
+    let margin = if compact { 8.0 } else { 16.0 };
+    let pad = if compact { 6.0 } else { 8.0 };
     let title_h = 14.0;
     let row_h = 15.0;
-    let card_w = (panel_rect.width() - margin * 2.0).clamp(200.0, 250.0);
+    let card_w = if compact {
+        (panel_rect.width() - margin * 2.0).clamp(165.0, 215.0)
+    } else {
+        (panel_rect.width() - margin * 2.0).clamp(200.0, 250.0)
+    };
     let card_h = pad + title_h + 5.0 + row_h * rows.len() as f32 + pad;
     let card = Rect::from_min_size(
         Pos2::new(
