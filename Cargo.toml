@@ -1,0 +1,58 @@
+[package]
+name = "hdrmapviewer"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-HDR image analyzer (ISO 21496-1 gain maps) - JPEG, AVIF, HEIF, JPEG XL"
+license = "MIT"
+
+[workspace]
+members = ["web"]
+default-members = ["."]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# common (native + wasm): GUI + lib
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.38"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+quick-xml = "0.42"
+jpeg-encoder = "0.6"
+sys-locale = "0.3"
+# Ultra-HDR format decoders (pure Rust)
+avif-rust = "0.3"
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms", "image"] }
+heic-rs = { version = "0.1.5", default-features = false, features = ["std"] }
+
+# native desktop extras
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+heic-rs = { version = "0.1.5", features = ["parallel"] }
+
+# wasm web extras
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement"] }
+
+[[bin]]
+name = "make_sample"
+path = "tools/make_sample.rs"
+
+[[bin]]
+name = "gen_licenses"
+path = "tools/gen_licenses.rs"
+
+[[bin]]
+name = "prepare_samples"
+path = "tools/prepare_samples.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"

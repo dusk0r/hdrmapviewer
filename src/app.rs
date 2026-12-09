@@ -1,0 +1,1105 @@
+//! egui application: viewer + info panel for Ultra-HDR images.
+//! Runs natively (eframe run_native) and in the browser (wasm32, WebRunner).
+
+use crate::analyze::{self, Analysis, SDR_WHITE_NITS};
+use crate::hist_widget;
+use crate::i18n::{self, Lang};
+use crate::model::{self, LoadedImage};
+use crate::render::{self, ViewMode};
+use eframe::egui;
+use egui::{Color32, TextureHandle, TextureOptions, Vec2};
+use image::RgbaImage;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Zoom {
+    Fit,
+    P50,
+    P100,
+    P200,
+}
+
+impl Zoom {
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Zoom::Fit => i18n::strings(lang).zoom_fit,
+            Zoom::P50 => "50 %",
+            Zoom::P100 => "100 %",
+            Zoom::P200 => "200 %",
+        }
+    }
+    fn factor(self) -> Option<f32> {
+        match self {
+            Zoom::Fit => None,
+            Zoom::P50 => Some(0.5),
+            Zoom::P100 => Some(1.0),
+            Zoom::P200 => Some(2.0),
+        }
+    }
+}
+
+/// Result of an async file read on the web, delivered via channel.
+type WebFileResult = (String, Result<Vec<u8>, String>);
+
+/// Shared progress state, updated by background jobs.
+#[derive(Clone)]
+struct ProgressState {
+    label: String,
+    frac: f32,
+}
+
+/// Where the bytes for a load job come from.
+enum LoadSrc {
+    Bytes(Vec<u8>),
+    Path(PathBuf),
+}
+
+/// Result of a background job, delivered via channel.
+enum JobResult {
+    Loaded {
+        gen_id: u64,
+        name: String,
+        result: Result<Box<(Arc<LoadedImage>, Analysis)>, String>,
+    },
+    Rendered {
+        gen_id: u64,
+        mode: ViewMode,
+        rgba: RgbaImage,
+    },
+}
+
+fn set_progress(prog: &Arc<Mutex<ProgressState>>, ctx: &egui::Context, frac: f32, label: &str) {
+    if let Ok(mut p) = prog.lock() {
+        p.frac = frac.clamp(0.0, 1.0);
+        p.label = label.to_string();
+    }
+    ctx.request_repaint();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_job<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::spawn(f);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_job<F: FnOnce() + 'static>(f: F) {
+    wasm_bindgen_futures::spawn_local(async move { f() });
+}
+
+/// Structured status bar message so changing the UI language updates it immediately.
+enum StatusMsg {
+    NoFile,
+    Loaded {
+        name: String,
+        w: u32,
+        h: u32,
+        has_gain_map: bool,
+    },
+    Error(String),
+}
+
+impl StatusMsg {
+    fn format(&self, lang: Lang) -> String {
+        let s = i18n::strings(lang);
+        match self {
+            StatusMsg::NoFile => s.no_file_status.to_string(),
+            StatusMsg::Loaded {
+                name,
+                w,
+                h,
+                has_gain_map,
+            } => {
+                let gm = if *has_gain_map {
+                    s.status_uhdr
+                } else {
+                    s.status_sdr
+                };
+                format!("{name} – {w}×{h} px – {gm}")
+            }
+            StatusMsg::Error(e) => format!("{}: {e}", s.error_prefix),
+        }
+    }
+}
+
+pub struct HdrViewerApp {
+    lang: Lang,
+    image: Option<Arc<LoadedImage>>,
+    analysis: Option<Analysis>,
+    mode: ViewMode,
+    zoom: Zoom,
+    textures: HashMap<ViewMode, TextureHandle>,
+    path: Option<PathBuf>,
+    status: StatusMsg,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    web_file_tx: mpsc::Sender<WebFileResult>,
+    web_file_rx: mpsc::Receiver<WebFileResult>,
+    job_tx: mpsc::Sender<JobResult>,
+    job_rx: mpsc::Receiver<JobResult>,
+    progress: Option<Arc<Mutex<ProgressState>>>,
+    load_pending: bool,
+    pending_render: Option<ViewMode>,
+    /// Monotonic generation incremented on every new image load to drop stale jobs.
+    image_gen: u64,
+    /// Pixel under the mouse cursor in base-image coordinates.
+    hover: Option<(u32, u32)>,
+    /// Whether the license window is open.
+    show_licenses: bool,
+    /// Optional case-insensitive filter in the license window.
+    license_filter: String,
+}
+
+impl Default for HdrViewerApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HdrViewerApp {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (jtx, jrx) = mpsc::channel();
+        Self {
+            lang: Lang::detect(),
+            image: None,
+            analysis: None,
+            mode: ViewMode::Sdr,
+            zoom: Zoom::Fit,
+            textures: HashMap::new(),
+            path: None,
+            status: StatusMsg::NoFile,
+            web_file_tx: tx,
+            web_file_rx: rx,
+            job_tx: jtx,
+            job_rx: jrx,
+            progress: None,
+            load_pending: false,
+            pending_render: None,
+            image_gen: 0,
+            hover: None,
+            show_licenses: false,
+            license_filter: String::new(),
+        }
+    }
+
+    /// Start loading + decoding + analyzing in the background.
+    fn spawn_load(&mut self, ctx: &egui::Context, name: String, src: LoadSrc) {
+        self.image_gen = self.image_gen.wrapping_add(1);
+        let gen_id = self.image_gen;
+        let s = i18n::strings(self.lang);
+        let prog = Arc::new(Mutex::new(ProgressState {
+            label: format!("{} {name} …", s.progress_loading_prefix),
+            frac: 0.05,
+        }));
+        self.progress = Some(prog.clone());
+        self.load_pending = true;
+        self.pending_render = None;
+        let tx = self.job_tx.clone();
+        let ctx2 = ctx.clone();
+        spawn_job(move || {
+            let data = match &src {
+                LoadSrc::Bytes(b) => Ok(b.clone()),
+                LoadSrc::Path(p) => std::fs::read(p).map_err(|e| e.to_string()),
+            };
+            let result = match data {
+                Err(e) => Err(e),
+                Ok(d) => {
+                    set_progress(&prog, &ctx2, 0.25, s.progress_decoding);
+                    match model::load_from_bytes(&name, &d) {
+                        Err(e) => Err(e),
+                        Ok(img) => {
+                            set_progress(&prog, &ctx2, 0.6, s.progress_analyzing);
+                            let a = analyze::analyze(&img);
+                            set_progress(&prog, &ctx2, 0.95, s.progress_done);
+                            Ok(Box::new((Arc::new(img), a)))
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(JobResult::Loaded {
+                gen_id,
+                name,
+                result,
+            });
+        });
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // on wasm files arrive via drag & drop
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.spawn_load(ctx, name, LoadSrc::Path(path));
+    }
+
+    fn open_bytes(&mut self, ctx: &egui::Context, name: &str, data: Vec<u8>) {
+        self.spawn_load(ctx, name.to_string(), LoadSrc::Bytes(data));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let dlg = rfd::FileDialog::new().add_filter(
+            i18n::strings(self.lang).file_filter_images,
+            &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif"],
+        );
+        if let Some(p) = dlg.pick_file() {
+            self.open_path(ctx, p);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn open_dialog(&mut self, _ctx: &egui::Context) {
+        let tx = self.web_file_tx.clone();
+        let filter_name = i18n::strings(self.lang).file_filter_images;
+        wasm_bindgen_futures::spawn_local(async move {
+            let dlg = rfd::AsyncFileDialog::new().add_filter(
+                filter_name,
+                &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif"],
+            );
+            if let Some(h) = dlg.pick_file().await {
+                let name = h.file_name();
+                let bytes = h.read().await;
+                let _ = tx.send((name, Ok(bytes)));
+            }
+        });
+    }
+
+    /// Return the cached texture for `mode`; if missing, upload `Sdr` directly
+    /// from the base image (instant, needed for zero-lag Ctrl-peek) or start a
+    /// background render job for computed views.
+    fn ensure_texture(&mut self, ctx: &egui::Context, mode: ViewMode) -> Option<TextureHandle> {
+        if let Some(t) = self.textures.get(&mode) {
+            return Some(t.clone());
+        }
+        let img = self.image.clone()?;
+        if mode == ViewMode::Sdr {
+            let (w, h) = img.base.dimensions();
+            let ci = egui::ColorImage::from_rgb([w as usize, h as usize], img.base.as_raw());
+            let tex = ctx.load_texture("view-Sdr", ci, TextureOptions::LINEAR);
+            self.textures.insert(ViewMode::Sdr, tex.clone());
+            return Some(tex);
+        }
+        if self.pending_render.is_some() {
+            return None;
+        }
+        let axis_max = self
+            .analysis
+            .as_ref()
+            .map(|a| a.hdr_axis_max)
+            .unwrap_or(1.0);
+        let s = i18n::strings(self.lang);
+        let prog = Arc::new(Mutex::new(ProgressState {
+            label: format!(
+                "{} „{}“ …",
+                s.progress_computing_view,
+                mode.label_i18n(self.lang)
+            ),
+            frac: 0.0,
+        }));
+        self.progress = Some(prog.clone());
+        self.pending_render = Some(mode);
+        let gen_id = self.image_gen;
+        let tx = self.job_tx.clone();
+        let ctx2 = ctx.clone();
+        spawn_job(move || {
+            let rgba = render::render_with_progress(&img, mode, axis_max, &|f| {
+                set_progress(&prog, &ctx2, f, s.progress_rendering)
+            });
+            let _ = tx.send(JobResult::Rendered { gen_id, mode, rgba });
+        });
+        None
+    }
+}
+
+impl eframe::App for HdrViewerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // results from background jobs (load/analyze, view rendering)
+        while let Ok(job) = self.job_rx.try_recv() {
+            match job {
+                JobResult::Loaded {
+                    gen_id,
+                    name,
+                    result,
+                } => {
+                    if gen_id != self.image_gen {
+                        continue; // stale load superseded by a newer one
+                    }
+                    self.load_pending = false;
+                    self.progress = None;
+                    match result {
+                        Ok(boxed) => {
+                            let (img, a) = *boxed;
+                            let (w, h) = img.base.dimensions();
+                            self.status = StatusMsg::Loaded {
+                                name: name.clone(),
+                                w,
+                                h,
+                                has_gain_map: img.metadata.is_some(),
+                            };
+                            self.path = Some(PathBuf::from(name));
+                            self.image = Some(img.clone());
+                            self.analysis = Some(a);
+                            self.textures.clear();
+                            // Pre-upload SDR base texture so holding Ctrl in any overlay
+                            // switches to the original image instantaneously.
+                            let ci = egui::ColorImage::from_rgb(
+                                [w as usize, h as usize],
+                                img.base.as_raw(),
+                            );
+                            let sdr_tex =
+                                ui.ctx()
+                                    .load_texture("view-Sdr", ci, TextureOptions::LINEAR);
+                            self.textures.insert(ViewMode::Sdr, sdr_tex);
+                            self.pending_render = None;
+                            self.hover = None;
+                        }
+                        Err(e) => self.status = StatusMsg::Error(e),
+                    }
+                }
+                JobResult::Rendered { gen_id, mode, rgba } => {
+                    if gen_id != self.image_gen {
+                        continue; // stale render from a previous image
+                    }
+                    self.pending_render = None;
+                    if !self.load_pending {
+                        self.progress = None;
+                    }
+                    let (w, h) = rgba.dimensions();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        rgba.as_raw(),
+                    );
+                    let tex =
+                        ui.ctx()
+                            .load_texture(format!("view-{mode:?}"), ci, TextureOptions::LINEAR);
+                    self.textures.insert(mode, tex);
+                }
+            }
+        }
+
+        // async file results from the web (file picker / drag & drop)
+        let ctx0 = ui.ctx().clone();
+        while let Ok((name, res)) = self.web_file_rx.try_recv() {
+            match res {
+                Ok(bytes) => self.open_bytes(&ctx0, &name, bytes),
+                Err(e) => self.status = StatusMsg::Error(e),
+            }
+        }
+
+        // drag & drop
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            let name = f
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.path().to_string_lossy().into_owned());
+            #[cfg(not(target_arch = "wasm32"))]
+            match f.bytes() {
+                Ok(bytes) => self.open_bytes(&ctx0, &name, bytes),
+                Err(e) => self.status = StatusMsg::Error(e),
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let tx = self.web_file_tx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let res = f.bytes_async().await;
+                    let _ = tx.send((name, res));
+                });
+            }
+        }
+
+        let lang = self.lang;
+        let s = i18n::strings(lang);
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let ctx = ui.ctx().clone();
+                if ui.button(s.open_file).clicked() {
+                    self.open_dialog(&ctx);
+                }
+                if ui.button(s.load_sample).clicked() {
+                    self.open_bytes(
+                        &ctx,
+                        s.embedded_sample_name,
+                        include_bytes!("../samples/embedded_sample.jpg").to_vec(),
+                    );
+                }
+                ui.label(
+                    self.path
+                        .as_ref()
+                        .map(|p| {
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_else(|| s.no_file_short.to_string()),
+                );
+                ui.separator();
+                ui.label(s.view_label);
+                egui::ComboBox::from_id_salt("view_mode")
+                    .selected_text(self.mode.label_i18n(lang))
+                    .show_ui(ui, |ui| {
+                        for m in ViewMode::ALL {
+                            ui.selectable_value(&mut self.mode, m, m.label_i18n(lang));
+                        }
+                    })
+                    .response
+                    .on_hover_text(s.ctrl_peek_tooltip);
+                ui.label(s.zoom_label);
+                egui::ComboBox::from_id_salt("zoom")
+                    .selected_text(self.zoom.label(lang))
+                    .show_ui(ui, |ui| {
+                        for z in [Zoom::Fit, Zoom::P50, Zoom::P100, Zoom::P200] {
+                            ui.selectable_value(&mut self.zoom, z, z.label(lang));
+                        }
+                    });
+                ui.separator();
+                egui::ComboBox::from_id_salt("lang")
+                    .width(48.0)
+                    .selected_text(self.lang.code())
+                    .show_ui(ui, |ui| {
+                        for l in Lang::ALL {
+                            ui.selectable_value(
+                                &mut self.lang,
+                                l,
+                                format!("{} – {}", l.code(), l.native_name()),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(s.lang_tooltip);
+                if ui.button(s.licenses_button).clicked() {
+                    self.show_licenses = !self.show_licenses;
+                }
+                ui.separator();
+                ui.label(self.status.format(lang));
+                if let Some(prog) = &self.progress {
+                    let (label, frac) = prog
+                        .lock()
+                        .map(|p| (p.label.clone(), p.frac))
+                        .unwrap_or_else(|_| (String::new(), 0.0));
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(180.0)
+                            .text(label),
+                    );
+                }
+            });
+        });
+
+        egui::Panel::right("info")
+            .default_size(400.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                ui.add_space(4.0);
+                if let Some(img) = &self.image {
+                    ui.heading(s.sec_file_gainmap);
+                    if let Some(m) = &img.metadata {
+                        ui.horizontal(|ui| {
+                            ui.label(s.gainmap_label);
+                            ui.colored_label(Color32::from_rgb(90, 220, 110), s.gainmap_present);
+                        });
+                        if img.gain_map.is_none() {
+                            ui.colored_label(
+                                Color32::from_rgb(230, 180, 60),
+                                s.gainmap_meta_only,
+                            );
+                        }
+                        if m.base_rendition_is_hdr {
+                            ui.colored_label(
+                                Color32::from_rgb(230, 180, 60),
+                                s.base_rendition_is_hdr_note,
+                            );
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(s.gainmap_label);
+                            ui.colored_label(
+                                Color32::from_rgb(230, 100, 90),
+                                s.gainmap_absent,
+                            );
+                        });
+                    }
+                    egui::CollapsingHeader::new(s.details_header)
+                        .id_salt("sec_details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let (w, h) = img.base.dimensions();
+                            egui::Grid::new("meta")
+                                .num_columns(2)
+                                .spacing([12.0, 4.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.label(s.detail_format);
+                                    ui.label(&img.format);
+                                    ui.end_row();
+                                    if let Some(cs) = &img.color_space {
+                                        ui.label(s.detail_color_space);
+                                        ui.label(cs);
+                                        ui.end_row();
+                                    }
+                                    if let Some(acs) = &img.alt_color_space {
+                                        if img.color_space.as_deref() != Some(acs.as_str()) {
+                                            ui.label(s.detail_hdr_color_space);
+                                            ui.label(acs);
+                                            ui.end_row();
+                                        }
+                                    }
+                                    ui.label(s.detail_image_size);
+                                    ui.label(format!("{w} × {h} px"));
+                                    ui.end_row();
+                                    if let Some(m) = &img.metadata {
+                                        ui.label(s.detail_gm_channels);
+                                        ui.label(if m.multichannel {
+                                            s.gm_channels_3
+                                        } else {
+                                            s.gm_channels_1
+                                        });
+                                        ui.end_row();
+                                    }
+                                    if let Some(g) = &img.gain_map {
+                                        ui.label(s.detail_gm_native);
+                                        let ratio = if g.native_width > 0 {
+                                            w as f32 / g.native_width as f32
+                                        } else {
+                                            1.0
+                                        };
+                                        ui.label(format!(
+                                            "{} × {} px (1:{:.2})",
+                                            g.native_width, g.native_height, ratio
+                                        ));
+                                        ui.end_row();
+                                    }
+                                    if let Some(n) = img.gain_map_bytes {
+                                        ui.label(s.detail_gm_compressed);
+                                        ui.label(format!(
+                                            "{n} {} ({:.1} KB)",
+                                            s.bytes_unit,
+                                            n as f64 / 1024.0
+                                        ));
+                                        ui.end_row();
+                                    }
+                                    if let Some(p) = img.gain_map_size_percent() {
+                                        ui.label(s.detail_file_larger);
+                                        ui.label(format!("+{p:.1} %"));
+                                        ui.end_row();
+                                    }
+                                    for (k, v) in &img.raw_meta {
+                                        // HDRCapacityMin/Max are displayed with nits below.
+                                        if k == "hdrgm:HDRCapacityMax"
+                                            || k == "hdrgm:HDRCapacityMin"
+                                        {
+                                            continue;
+                                        }
+                                        ui.label(k);
+                                        ui.label(v);
+                                        ui.end_row();
+                                    }
+                                    if let Some(m) = &img.metadata {
+                                        let (cmin, cmax) = analyze::capacity_nits(m);
+                                        ui.label("HDRCapacityMax");
+                                        ui.label(format!(
+                                            "{:.3} log2 ≈ {:.0} cd/m²",
+                                            m.hdr_capacity_max, cmax
+                                        ));
+                                        ui.end_row();
+                                        ui.label("HDRCapacityMin");
+                                        ui.label(format!(
+                                            "{:.3} log2 ≈ {:.0} cd/m²",
+                                            m.hdr_capacity_min, cmin
+                                        ));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+
+                    // Compute hovered pixel once and share across histograms & readout.
+                    let hover_pi = self.hover.and_then(|(x, y)| analyze::pixel_info(img, x, y));
+
+                    if let Some(a) = &self.analysis {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(s.sec_analysis).heading(),
+                        )
+                        .id_salt("sec_analysis")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "{}: {:.1} % ({} px)",
+                                s.hdr_pixels_label,
+                                a.hdr_pixel_percent(),
+                                a.hdr_pixel_count
+                            ));
+                            if a.hdr_and_wide_gamut_count > 0 {
+                                ui.label(format!(
+                                    "{}: {:.1} % ({} px, {} {} HDR)",
+                                    s.wg_pixels_label,
+                                    a.wide_gamut_pixel_percent(),
+                                    a.wide_gamut_pixel_count,
+                                    s.of_which_hdr,
+                                    a.hdr_and_wide_gamut_count
+                                ));
+                            } else {
+                                ui.label(format!(
+                                    "{}: {:.1} % ({} px)",
+                                    s.wg_pixels_label,
+                                    a.wide_gamut_pixel_percent(),
+                                    a.wide_gamut_pixel_count
+                                ));
+                            }
+                            ui.label(format!(
+                                "{}: {:.0} cd/m² ({:+.2} EV)  |  P99.9: {:.0}  |  P99: {:.0} cd/m²",
+                                s.max_brightness_label,
+                                a.max_nits(),
+                                a.max_hdr_log2_lum,
+                                a.p999_nits(),
+                                a.p99_nits()
+                            ));
+                            if let Some(m) = &img.metadata {
+                                if m.hdr_capacity_max > 0.01 {
+                                    let used = (a.max_hdr_log2_lum.max(0.0) / m.hdr_capacity_max
+                                        * 100.0)
+                                        .clamp(0.0, 999.0);
+                                    ui.label(format!(
+                                        "{}: {:.0} % ({:+.2} / {:+.2} EV)",
+                                        s.headroom_usage_label,
+                                        used,
+                                        a.max_hdr_log2_lum.max(0.0),
+                                        m.hdr_capacity_max
+                                    ));
+                                }
+                            }
+                            let mean_g = a.mean_log2_gain() as f32;
+                            ui.label(format!(
+                                "Gain: Min {:+.2} (×{:.2}) | {} {:+.2} (×{:.2}) | Max {:+.2} (×{:.2}) EV",
+                                a.min_log2_gain,
+                                2f32.powf(a.min_log2_gain),
+                                s.gain_mean_label,
+                                mean_g,
+                                2f32.powf(mean_g),
+                                a.max_log2_gain,
+                                2f32.powf(a.max_log2_gain),
+                            ));
+                            if img.gain_map.is_some() {
+                                ui.label(format!(
+                                    "{}: {} .. {} ({})  |  {}: {SDR_WHITE_NITS:.0} cd/m²",
+                                    s.gm_range_label,
+                                    a.gain_sample_min,
+                                    a.gain_sample_max,
+                                    s.of_255,
+                                    s.sdr_white_label
+                                ));
+                            } else {
+                                ui.label(format!(
+                                    "{}: {SDR_WHITE_NITS:.0} cd/m²",
+                                    s.ref_sdr_white_label
+                                ));
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(s.sec_histograms).heading(),
+                        )
+                        .id_salt("sec_histograms")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            hist_widget::histogram(
+                                ui,
+                                s.hist_sdr_title,
+                                &a.sdr_hist,
+                                0.0,
+                                255.0,
+                                s.hist_sdr_min,
+                                s.hist_sdr_max,
+                                Color32::from_rgb(120, 170, 255),
+                                None,
+                                hover_pi.as_ref().map(|p| p.sdr_luma8 as f32),
+                                lang,
+                            );
+                            ui.add_space(4.0);
+                            hist_widget::histogram(
+                                ui,
+                                s.hist_hdr_title,
+                                &a.hdr_hist,
+                                a.hdr_axis_min,
+                                a.hdr_axis_max,
+                                s.hist_black,
+                                &format!("{:+.2} log2", a.hdr_axis_max),
+                                Color32::from_rgb(255, 170, 60),
+                                Some(0.0), // narrow strip under plot: SDR range up to SDR white
+                                hover_pi.as_ref().map(|p| p.hdr_log2_lum),
+                                lang,
+                            );
+                            if img.gain_map.is_some() {
+                                let (gmin, gmax) = img
+                                    .metadata
+                                    .as_ref()
+                                    .map(|m| m.gain_range_all())
+                                    .unwrap_or((0.0, 0.0));
+                                ui.add_space(4.0);
+                                hist_widget::histogram(
+                                    ui,
+                                    s.hist_gm_title,
+                                    &a.gain_hist,
+                                    0.0,
+                                    255.0,
+                                    &format!("0 ({gmin:+.2} EV)"),
+                                    &format!("255 ({gmax:+.2} EV)"),
+                                    Color32::from_rgb(120, 220, 150),
+                                    None,
+                                    hover_pi
+                                        .as_ref()
+                                        .and_then(|p| p.gain_sample.map(|s| s as f32)),
+                                    lang,
+                                );
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(s.sec_cie).heading(),
+                        )
+                        .id_salt("sec_cie")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            hist_widget::cie_chromaticity_diagram(
+                                ui,
+                                &a.cie_grid,
+                                a.gamut_primaries,
+                                hover_pi.as_ref().and_then(|p| p.base_cie_xy),
+                                hover_pi.as_ref().and_then(|p| p.hdr_cie_xy),
+                                lang,
+                            );
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    egui::CollapsingHeader::new(egui::RichText::new(s.sec_hover).heading())
+                        .id_salt("sec_hover")
+                        .default_open(true)
+                        .show(ui, |ui| match &hover_pi {
+                            Some(pi) => {
+                                let delta = pi.hdr_log2_lum - pi.sdr_log2_lum;
+                                egui::Grid::new("hover")
+                                    .num_columns(2)
+                                    .spacing([12.0, 4.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.label(s.hover_pixel);
+                                        ui.label(format!("({}, {})", pi.x, pi.y));
+                                        ui.end_row();
+                                        ui.label("SDR");
+                                        ui.label(format!(
+                                            "RGB({}, {}, {}) – Luma {} – {:.0} cd/m²",
+                                            pi.sdr_rgb[0],
+                                            pi.sdr_rgb[1],
+                                            pi.sdr_rgb[2],
+                                            pi.sdr_luma8,
+                                            pi.sdr_nits
+                                        ));
+                                        ui.end_row();
+                                        if let Some([sr, sg, sb]) = pi.gain_sample_rgb {
+                                            ui.label(s.hover_gm_sample);
+                                            ui.label(format!("RGB({sr}, {sg}, {sb}) / 255"));
+                                            ui.end_row();
+                                        } else if let Some(gs) = pi.gain_sample {
+                                            ui.label(s.hover_gm_sample);
+                                            ui.label(format!("{gs} / 255"));
+                                            ui.end_row();
+                                        }
+                                        if let Some([gr, gg, gb]) = pi.log2_gain_rgb {
+                                            ui.label(s.hover_gain_rgb);
+                                            ui.label(format!("{gr:+.2} / {gg:+.2} / {gb:+.2} EV"));
+                                            ui.end_row();
+                                        } else {
+                                            ui.label(s.hover_gain_mono);
+                                            ui.label(format!(
+                                                "{:+.3} EV (×{:.2})",
+                                                pi.log2_gain,
+                                                2f32.powf(pi.log2_gain)
+                                            ));
+                                            ui.end_row();
+                                        }
+                                        ui.label(s.hover_hdr_lum);
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!(
+                                                "{:+.3} EV ≈ {:.0} cd/m²",
+                                                pi.hdr_log2_lum, pi.hdr_nits
+                                            ));
+                                            if pi.is_over_sdr {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(255, 170, 60),
+                                                    "HDR",
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label(s.hover_delta_lum);
+                                        ui.label(format!(
+                                            "{:+.3} EV (×{:.2})",
+                                            delta,
+                                            2f32.powf(delta)
+                                        ));
+                                        ui.end_row();
+                                        ui.label(s.hover_wide_gamut);
+                                        if pi.is_wide_gamut {
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(0, 215, 225),
+                                                    pi.gamut_primaries.short_label(),
+                                                );
+                                                ui.label(format!(
+                                                    "+{:.0} % {}",
+                                                    pi.wide_gamut_excess * 100.0,
+                                                    s.hover_over_srgb
+                                                ));
+                                            });
+                                        } else {
+                                            ui.label(s.hover_in_srgb);
+                                        }
+                                        ui.end_row();
+                                    });
+                            }
+                            None => {
+                                ui.label("—");
+                            }
+                        });
+
+                    if let Some(raw) = &img.iso21496_raw {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::CollapsingHeader::new(format!(
+                            "{}, {} {})",
+                            s.iso_raw_prefix,
+                            raw.len(),
+                            s.bytes_unit
+                        ))
+                        .id_salt("sec_iso_raw")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let hex: String = raw
+                                .iter()
+                                .take(64)
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            ui.label(if raw.len() > 64 {
+                                format!("{hex} …")
+                            } else {
+                                hex
+                            });
+                        });
+                    }
+                } else {
+                    ui.label(s.empty_panel_title);
+                    ui.label(s.empty_panel_hint);
+                }
+                    });
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let panel_rect = ui.max_rect();
+            let dims = self.image.as_ref().map(|i| i.base.dimensions());
+            if let Some((w, h)) = dims {
+                let ctx = ui.ctx().clone();
+                // Hold Ctrl in any non-SDR view to instantaneously peek at the original image.
+                let peek_original = self.mode != ViewMode::Sdr
+                    && !ctx.egui_wants_keyboard_input()
+                    && ctx.input(|i| i.modifiers.ctrl);
+                let display_mode = if peek_original {
+                    ViewMode::Sdr
+                } else {
+                    self.mode
+                };
+                if let Some(tex) = self.ensure_texture(&ctx, display_mode) {
+                    let size = match self.zoom.factor() {
+                        Some(f) => Vec2::new(w as f32 * f, h as f32 * f),
+                        None => {
+                            let avail = ui.available_size();
+                            let s = (avail.x / w as f32).min(avail.y / h as f32).min(1.0);
+                            Vec2::new(w as f32 * s, h as f32 * s)
+                        }
+                    };
+                    let resp = egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui.image((tex.id(), size)))
+                        .inner;
+                    // pixel under the mouse cursor (base-image coordinates)
+                    self.hover = resp.hover_pos().and_then(|pos| {
+                        let fx = (pos.x - resp.rect.left()) / resp.rect.width().max(1.0) * w as f32;
+                        let fy = (pos.y - resp.rect.top()) / resp.rect.height().max(1.0) * h as f32;
+                        if fx >= 0.0 && fy >= 0.0 && (fx as u32) < w && (fy as u32) < h {
+                            Some((fx as u32, fy as u32))
+                        } else {
+                            None
+                        }
+                    });
+                } else if self.pending_render.is_some() {
+                    // view is being computed in the background
+                    ui.centered_and_justified(|ui| {
+                        ui.add(egui::Spinner::new().size(40.0));
+                    });
+                }
+
+                // Subtle badge while holding Ctrl to peek at the original image.
+                if peek_original {
+                    let layer = egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("ctrl_original_badge"),
+                    );
+                    let p = ctx.layer_painter(layer).with_clip_rect(panel_rect);
+                    let galley = p.layout_no_wrap(
+                        s.ctrl_peek_badge.to_string(),
+                        egui::FontId::proportional(11.5),
+                        Color32::from_gray(235),
+                    );
+                    let pill = egui::Rect::from_min_size(
+                        panel_rect.left_top() + Vec2::new(14.0, 14.0),
+                        galley.size() + Vec2::new(20.0, 10.0),
+                    );
+                    p.rect(
+                        pill,
+                        egui::CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(20, 20, 24, 215),
+                        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    p.galley(
+                        pill.center() - galley.size() * 0.5,
+                        galley,
+                        Color32::from_gray(235),
+                    );
+                }
+
+                // Floating color-scale legend in the bottom-right corner of the
+                // image viewport, always painted in front of the image.
+                if matches!(
+                    display_mode,
+                    ViewMode::OverlayColorScale | ViewMode::OverlayColorScaleAll
+                ) {
+                    if let Some(img) = &self.image {
+                        let (title, min_l, max_l) = match display_mode {
+                            ViewMode::OverlayColorScale => {
+                                let amax = self
+                                    .analysis
+                                    .as_ref()
+                                    .map(|a| a.hdr_axis_max)
+                                    .unwrap_or(1.0);
+                                (
+                                    s.legend_cs_over_sdr_title,
+                                    s.legend_cs_over_sdr_min.to_string(),
+                                    format!(
+                                        "{:+.2} log2 ({:.0} cd/m²)",
+                                        amax,
+                                        crate::gainmap::nits(amax)
+                                    ),
+                                )
+                            }
+                            _ => {
+                                let m = img.metadata.clone().unwrap_or_default();
+                                let (gmin, gmax) = m.gain_range_all();
+                                let left = if gmin < -1e-4 {
+                                    format!(
+                                        "{:+.2} EV (×{:.2}, {})",
+                                        gmin,
+                                        2f32.powf(gmin),
+                                        s.legend_darker
+                                    )
+                                } else if gmin.abs() <= 1e-4 {
+                                    format!("0.00 EV (×1.00, {})", s.legend_unchanged)
+                                } else {
+                                    format!("{:+.2} EV (×{:.2}, min)", gmin, 2f32.powf(gmin))
+                                };
+                                let right = format!(
+                                    "{:+.2} EV (×{:.2}, {})",
+                                    gmax,
+                                    2f32.powf(gmax),
+                                    s.legend_brighter
+                                );
+                                (s.legend_cs_all_title, left, right)
+                            }
+                        };
+                        hist_widget::color_scale_overlay(&ctx, panel_rect, title, &min_l, &max_l);
+                    }
+                } else if display_mode == ViewMode::OverlayHdrAndGamut {
+                    if let Some(img) = &self.image {
+                        hist_widget::hdr_gamut_legend_overlay(
+                            &ctx,
+                            panel_rect,
+                            img.hdr_primaries(),
+                            lang,
+                        );
+                    }
+                }
+            } else if self.load_pending {
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::Spinner::new().size(40.0));
+                });
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(s.empty_viewport_hint);
+                });
+            }
+        });
+
+        // License window (full third-party licenses, copyrights & NOTICEs in licenses.txt)
+        if self.show_licenses {
+            static LICENSE_LINES: std::sync::OnceLock<Vec<&'static str>> =
+                std::sync::OnceLock::new();
+            let all_lines =
+                LICENSE_LINES.get_or_init(|| include_str!("../licenses.txt").lines().collect());
+
+            egui::Window::new(s.licenses_window_title)
+                .id(egui::Id::unique("licenses_window"))
+                .open(&mut self.show_licenses)
+                .default_size([720.0, 520.0])
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(s.filter_label);
+                        ui.text_edit_singleline(&mut self.license_filter);
+                        if !self.license_filter.is_empty() && ui.button("×").clicked() {
+                            self.license_filter.clear();
+                        }
+                    });
+                    ui.separator();
+
+                    let needle = self.license_filter.trim().to_ascii_lowercase();
+                    let filtered: Vec<&'static str>;
+                    let lines: &[&'static str] = if needle.is_empty() {
+                        all_lines.as_slice()
+                    } else {
+                        filtered = all_lines
+                            .iter()
+                            .copied()
+                            .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                            .collect();
+                        &filtered
+                    };
+
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, lines.len(), |ui, range| {
+                            for line in &lines[range] {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(*line).monospace().size(12.0),
+                                    )
+                                    .extend(),
+                                );
+                            }
+                        });
+                });
+        }
+    }
+}

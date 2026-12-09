@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ultra-HDR Viewer</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #141416;
+      color: #e8e8ea;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      overflow: hidden;
+    }
+    #canvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      outline: none;
+    }
+  </style>
+</head>
+<body>
+  <!-- eframe WebRunner rendert in diese Canvas (siehe src/lib.rs, web::start) -->
+  <canvas id="canvas"></canvas>
+</body>
+</html>
