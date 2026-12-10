@@ -98,6 +98,10 @@ Render-Modi (SDR, HDR-Vorschau, Gain-Map, Pink, Farbskalen, HDR-Leuchten, Wide-G
 ## Build & Test
 - `cargo run --release` – GUI-App starten (egui/eframe; Release wegen 4000-px-Analyse)
 - `cargo run --release --bin hdrinfo -- <datei>...` – Headless-Analyse ohne GUI
+- `cargo run --release --bin hdrinfo -- --json <datei>...` – JSON-Array (ein kompaktes
+  Objekt pro Datei, englische Property-Namen wie `gainMapPresent`, `gainMap.sizeBytes`,
+  `gainMap.sizeIncreasePercent`, `analysis.hdrPixelPercent`; optionale Properties fehlen,
+  wenn nicht zutreffend; Fehler als `{"file":...,"error":...}`)
 - `cargo run --release --bin make_sample -- <out.jpg> [w] [h] [exif-orientation]` – synthetisches Ultra-HDR-JPEG erzeugen
 - `cargo run --bin prepare_samples` – eigene Ultra-HDR-JPEGs anonymisieren und `embedded_sample.jpg` sowie `samples/{sdr,avif,heic,jxl}/` neu erzeugen
 - `cargo run --bin gen_licenses` – vollständige `licenses.txt` (Projektlizenz, Copyright-Vermerke, NOTICE-Dateien, Font-Lizenzen & deduplizierte Volltexte) neu generieren
