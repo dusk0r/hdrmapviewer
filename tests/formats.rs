@@ -25,6 +25,37 @@ fn avif_sdr_decodes_without_gain_map() {
 }
 
 #[test]
+fn png_ultrahdr_gmap_gdat_end_to_end() {
+    // real Android-style HDR screenshot: SDR PNG + gmAP + gdAT (embedded gain-map PNG)
+    let data = sample("png/sample_ultrahdr.png");
+    let img = model::load_from_bytes("sample_ultrahdr.png", &data).expect("PNG Ultra-HDR decode");
+    assert_eq!(img.format, "PNG");
+    assert_eq!(model::sniff(&data), model::Format::Png);
+    let m = img.metadata.as_ref().expect("gmAP metadata missing");
+    assert!(
+        (m.gain_map_max - 2.3).abs() < 0.05,
+        "gain_map_max = {}",
+        m.gain_map_max
+    );
+    assert!(!m.multichannel);
+    let g = img.gain_map.as_ref().expect("gain map pixels missing");
+    assert_eq!((g.width, g.height), (img.base.width(), img.base.height()));
+    assert_eq!((g.native_width, g.native_height), (1000, 462));
+    assert_eq!(
+        img.base_primaries(),
+        hdrmapviewer::colorspace::ColorPrimaries::DisplayP3
+    );
+    assert!(img.gain_map_bytes.is_some_and(|n| n > 1000));
+    assert!(img.gain_map_size_percent().is_some());
+    let a = analyze::analyze(&img);
+    assert!(a.hdr_pixel_count > 0, "expected HDR pixels in the sample");
+    for mode in ViewMode::ALL {
+        let r = hdrmapviewer::render::render(&img, mode, a.hdr_axis_max);
+        assert_eq!(r.dimensions(), img.base.dimensions());
+    }
+}
+
+#[test]
 fn avif_ultrahdr_tmap_end_to_end() {
     let data = sample("avif/sample_ultrahdr.avif");
     let img = model::load_from_bytes("sample_ultrahdr.avif", &data).expect("AVIF Ultra-HDR decode");

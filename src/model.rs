@@ -6,6 +6,7 @@ use crate::gainmap::GainMapMetadata;
 use crate::heif::HeifBackend;
 use crate::jpeg::JpegBackend;
 use crate::jxl::JxlBackend;
+use crate::png::PngBackend;
 use crate::{colorspace, exif, isobmff, rotate};
 use image::{imageops, GrayImage, RgbImage};
 use std::path::{Path, PathBuf};
@@ -125,12 +126,16 @@ pub enum Format {
     Avif,
     Heif,
     Jxl,
+    Png,
     Unknown,
 }
 
 pub fn sniff(data: &[u8]) -> Format {
     if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
         return Format::Jpeg;
+    }
+    if data.len() >= 8 && data[..8] == crate::png::PNG_SIG {
+        return Format::Png;
     }
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
         return if isobmff::is_heif_brand(data) {
@@ -164,6 +169,7 @@ pub fn load_from_bytes(name: &str, data: &[u8]) -> Result<LoadedImage, String> {
         Format::Avif => AvifBackend::decode(data)?,
         Format::Heif => HeifBackend::decode(data)?,
         Format::Jxl => JxlBackend::decode(data)?,
+        Format::Png => PngBackend::decode(data)?,
         Format::Unknown => return Err("unbekanntes Bildformat".into()),
     };
     Ok(finalize_decoded(Path::new(name), data.len(), decoded))

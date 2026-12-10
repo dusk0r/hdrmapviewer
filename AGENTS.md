@@ -3,7 +3,7 @@
 ## Projektziel
 Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
 (ISO 21496-1 Gain Map). Unterstützte Formate: **Ultra-HDR-JPEG**, **AVIF**,
-**HEIF/HEIC** und **JPEG XL** – alle mit reinen Rust-Crates dekodiert
+**HEIF/HEIC**, **JPEG XL** und **PNG** (mit Gain Map) – alle mit reinen Rust-Crates dekodiert
 (Architektur siehe `docs/ARCHITECTURE.md`).
 
 ## Sprache & Konventionen
@@ -26,6 +26,7 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
 
 ## Format-Erkennung (Sniffing der Magic Bytes)
 - JPEG: `FF D8 FF`
+- PNG: Signatur `89 50 4E 47 0D 0A 1A 0A`
 - AVIF/HEIF (ISOBMFF): Box `ftyp` an Offset 4; Marke ab Offset 8 entscheidet:
   `heic`/`heif`/`mif1`/… → HEIF, sonst AVIF
 - JPEG XL: Signatur `0C 4A 58 4C 20 0D 0A 87 0A` (JXL-Container) bzw. `FF 0A`
@@ -43,6 +44,11 @@ Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Resul
 - **jxl** (`src/jxl.rs`): JXL-Container-Boxen (`jxlc`/`jxlp`/`jhgm`) oder Raw
   Codestream; `jhgm` = ISO 21496-1 Annex C.2 + Gain-Map-Codestream. Dekodierung
   mit `jxl-oxide` (reines Rust, Features `moxcms`+`image`, ohne rayon für WASM).
+- **png** (`src/png.rs`): PNG über `image`-Crate (Feature `png`, reines Rust);
+  eigene Chunk-Parsing (length/type/data/CRC). Gain Map nach Android-HDR-Screenshot-Konvention
+  (`gmAP`-Versionschunk + `gdAT`-Chunk mit eingebettetem Gain-Map-PNG, dessen `gmAP` die
+  ISO-21496-1-Annex-C.2-Metadaten trägt) bzw. XMP in `iTXt` (`hdrgm:*`); `eXIf` für
+  Orientierung, `cICP` für Farbraum. Sample: `samples/png/sample_ultrahdr.png`.
 - **heif** (`src/heif.rs`): HEIF/HEIC über `heic-rs` (reines Rust, `MIT OR
   Apache-2.0`, zero `unsafe`, 4:0:0 Monochrome + 4:2:0/4:2:2/4:4:4, 8/10-Bit,
   Grid-Tiles, WASM-tauglich ohne rayon). Nutzt `isobmff::IsoContainer` direkt
@@ -90,7 +96,7 @@ Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Resul
   Pixel-Fortschritt.
 
 ## Gemeinsame Pipeline (formatunabhängig)
-Datei-Bytes → Sniffing (`model::sniff`) → Backend-Trait `FormatBackend` (`jpeg`, `avif`, `heif`, `jxl`) →
+Datei-Bytes → Sniffing (`model::sniff`) → Backend-Trait `FormatBackend` (`jpeg`, `avif`, `heif`, `jxl`, `png`) →
 `model::finalize_decoded` (EXIF-Orientierung + Gain-Map-Resampling) → `gainmap::HdrEvaluator` →
 Analyse (SDR/HDR/Gain-Histogramme, Wide-Gamut-Anteil, CIE-xy-Grid) →
 Render-Modi (SDR, HDR-Vorschau, Gain-Map, Pink, Farbskalen, HDR-Leuchten, Wide-Gamut-Leuchten, HDR vs. Wide Gamut).

@@ -217,8 +217,169 @@ fn rebalance_signed(in_path: &str, out_path: &str) {
     );
 }
 
+/// IEEE 802.3 CRC32 for PNG chunks.
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Append a valid PNG chunk `(length, type, data, crc32)` to `out`.
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+/// Insert `extra_chunks` into a valid PNG byte stream right before the first
+/// chunk whose type equals `before_type` (e.g. `b"IDAT"` or `b"IEND"`).
+fn inject_png_chunks(png: &[u8], before_type: &[u8; 4], extra: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    assert!(png.len() > 8 && &png[..8] == b"\x89PNG\r\n\x1a\n");
+    let mut out = Vec::with_capacity(png.len() + 4096);
+    out.extend_from_slice(&png[..8]);
+    let mut off = 8usize;
+    let mut inserted = false;
+    while off + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[off..off + 4].try_into().unwrap()) as usize;
+        let ctype: &[u8; 4] = png[off + 4..off + 8].try_into().unwrap();
+        let total = 12 + len;
+        if !inserted && ctype == before_type {
+            for &(t, d) in extra {
+                write_png_chunk(&mut out, t, d);
+            }
+            inserted = true;
+        }
+        out.extend_from_slice(&png[off..off + total]);
+        off += total;
+    }
+    out
+}
+
+/// Convert an Ultra-HDR JPEG into an Android 16 / Skia-style HDR PNG (`gmAP` + `gdAT`
+/// PNG-in-PNG encapsulation with ISO 21496-1 binary metadata).
+fn convert_to_hdr_png(in_path: &str, out_path: &str) {
+    use hdrmapviewer::colorspace::ColorPrimaries;
+    use hdrmapviewer::{iso21496_meta, model};
+    use image::ImageEncoder;
+
+    let img = model::load(std::path::Path::new(in_path)).expect("decode input Ultra-HDR image");
+    let meta = img
+        .metadata
+        .as_ref()
+        .expect("input image has no gain map metadata");
+    let gm = img.gain_map.as_ref().expect("input image has no gain map");
+
+    // 1. Encode SDR base RGB as PNG
+    let (w, h) = img.base.dimensions();
+    let mut base_png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut base_png)
+        .write_image(img.base.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .expect("encode base PNG");
+
+    // Add cICP chunk before IDAT if Display P3 or BT.2020 (PNG 3rd Edition)
+    let cicp: Option<[u8; 4]> = match img.base_primaries() {
+        ColorPrimaries::DisplayP3 => Some([12, 13, 0, 1]),
+        ColorPrimaries::Bt2020 => Some([9, 13, 0, 1]),
+        ColorPrimaries::Srgb => Some([1, 13, 0, 1]),
+        _ => None,
+    };
+    if let Some(c) = cicp {
+        base_png = inject_png_chunks(&base_png, b"IDAT", &[(b"cICP", &c)]);
+    }
+
+    // 2. Encode gain map at its native resolution as PNG + inner `gmAP` ISO 21496-1 chunk
+    let gw = gm.native_width.max(1);
+    let gh = gm.native_height.max(1);
+    let mut gm_png = Vec::new();
+    if let Some(rgb_gm) = &gm.rgb_samples {
+        // Resample down to native resolution if needed
+        let mut raw = vec![0u8; (gw * gh * 3) as usize];
+        for y in 0..gh {
+            let sy = ((y as f32 + 0.5) * h as f32 / gh as f32) as u32;
+            let sy = sy.min(h - 1);
+            for x in 0..gw {
+                let sx = ((x as f32 + 0.5) * w as f32 / gw as f32) as u32;
+                let sx = sx.min(w - 1);
+                let s = rgb_gm[(sy * w + sx) as usize];
+                let d = ((y * gw + x) * 3) as usize;
+                raw[d] = (s[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                raw[d + 1] = (s[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                raw[d + 2] = (s[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        image::codecs::png::PngEncoder::new(&mut gm_png)
+            .write_image(&raw, gw, gh, image::ExtendedColorType::Rgb8)
+            .expect("encode RGB gain map PNG");
+    } else {
+        let mut raw = vec![0u8; (gw * gh) as usize];
+        for y in 0..gh {
+            let sy = ((y as f32 + 0.5) * h as f32 / gh as f32) as u32;
+            let sy = sy.min(h - 1);
+            for x in 0..gw {
+                let sx = ((x as f32 + 0.5) * w as f32 / gw as f32) as u32;
+                let sx = sx.min(w - 1);
+                let s = gm.samples[(sy * w + sx) as usize];
+                raw[(y * gw + x) as usize] = (s.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        image::codecs::png::PngEncoder::new(&mut gm_png)
+            .write_image(&raw, gw, gh, image::ExtendedColorType::L8)
+            .expect("encode mono gain map PNG");
+    }
+
+    let iso_bytes = img.iso21496_raw.clone().unwrap_or_else(|| {
+        iso21496_meta::write_annex_c2_mono(
+            meta.gain_map_min as f64,
+            meta.gain_map_max as f64,
+            meta.gamma as f64,
+            meta.offset_sdr as f64,
+            meta.offset_hdr as f64,
+            meta.hdr_capacity_min as f64,
+            meta.hdr_capacity_max as f64,
+        )
+    });
+    let gm_png_with_meta = inject_png_chunks(&gm_png, b"IDAT", &[(b"gmAP", &iso_bytes)]);
+
+    // 3. Inject outer `gmAP` (4-byte ISO version header 0/0) + `gdAT` (nested gain-map PNG)
+    let version_header = [0u8, 0, 0, 0];
+    let final_png = inject_png_chunks(
+        &base_png,
+        b"IEND",
+        &[(b"gmAP", &version_header), (b"gdAT", &gm_png_with_meta)],
+    );
+
+    if let Some(parent) = std::path::Path::new(out_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(out_path, &final_png).expect("write output HDR PNG");
+    println!(
+        "wrote {out_path}: {w}x{h} PNG ({} B), gain map {gw}x{gh} ({} B in gdAT), ISO 21496-1 ({} B in gmAP)",
+        final_png.len(),
+        gm_png_with_meta.len(),
+        iso_bytes.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--to-hdr-png") {
+        if args.len() != 3 {
+            eprintln!("usage: make_sample --to-hdr-png <in.jpg> <out.png>");
+            std::process::exit(2);
+        }
+        convert_to_hdr_png(&args[1], &args[2]);
+        return;
+    }
     if args.first().map(|s| s.as_str()) == Some("--rebalance-signed") {
         if args.len() != 3 {
             eprintln!("usage: make_sample --rebalance-signed <in.jpg> <out.jpg>");

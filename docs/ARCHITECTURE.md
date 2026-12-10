@@ -100,6 +100,17 @@ AVIF = ISOBMFF-Container. Eigenes Box-Parsing-Modul (`isobmff.rs`, pure Rust):
   (4:0:0 Monochrome `tmap`) und `sample_apple_gainmap.heic` (4:0:0 Monochrome
   Apple `auxC`), alle abgeleitet aus den eigenen Fotos via `prepare_samples`.
 
+## 4b. Backend PNG (implementiert: `src/png.rs`)
+
+- Dekode via `image`-Crate (Feature `png`, pure Rust); Chunk-Parsing lokal
+  (`length/type/data/CRC`).
+- **Gain Map** nach Android-HDR-Screenshot-Konvention (AOSP) / W3C-Vorschlag
+  w3c/png#380: äußeres PNG mit `gmAP`-Chunk (ISO-21496-1-Versionsbyte) und
+  `gdAT`-Chunk, der ein komplettes eingebettetes Gain-Map-PNG enthält; dessen
+  eigenes `gmAP` trägt die vollen Annex-C.2-Metadaten. XMP in `iTXt`
+  (`hdrgm:*`) als Fallback, `eXIf` für Orientierung, `cICP` für Farbraum.
+- Reales Sample: `samples/png/sample_ultrahdr.png` (1280×590, Gain Map 640×294).
+
 ## 4. Backend JPEG XL (implementiert: `src/jxl.rs`)
 
 - Container: JXL-Signaturbox (`00 00 00 0C 4A 58 4C 20 0D 0A 87 0A`), Boxen

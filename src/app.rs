@@ -19,8 +19,7 @@ const NEAREST_ZOOM_THRESHOLD: f32 = 2.0;
 /// Viewport width below which the UI switches to compact / mobile layout.
 const COMPACT_WIDTH: f32 = 760.0;
 
-#[cfg(not(target_arch = "wasm32"))]
-const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif"];
+const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif", "png"];
 
 /// Async file events from the web file picker or drag & drop.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -417,10 +416,7 @@ impl HdrViewerApp {
         let ctx2 = ctx.clone();
         let filter_name = i18n::strings(self.lang).file_filter_images;
         wasm_bindgen_futures::spawn_local(async move {
-            let dlg = rfd::AsyncFileDialog::new().add_filter(
-                filter_name,
-                &["jpg", "jpeg", "avif", "jxl", "heic", "heif", "hif"],
-            );
+            let dlg = rfd::AsyncFileDialog::new().add_filter(filter_name, SUPPORTED_EXTS);
             if let Some(h) = dlg.pick_file().await {
                 let name = h.file_name();
                 let _ = tx.send(WebFileEvent::Reading(name.clone()));

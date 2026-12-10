@@ -20,6 +20,7 @@ pub mod jpeg_segments;
 pub mod jxl;
 pub mod model;
 pub mod mpf;
+pub mod png;
 pub mod render;
 pub mod xmp;
 
