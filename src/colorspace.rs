@@ -205,6 +205,17 @@ impl ColorPrimaries {
         }
     }
 
+    /// Canonical human-readable color space name for UI summaries.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ColorPrimaries::Srgb => "sRGB",
+            ColorPrimaries::DisplayP3 => "Display P3",
+            ColorPrimaries::Bt2020 => "BT.2020",
+            ColorPrimaries::AdobeRgb => "Adobe RGB",
+            ColorPrimaries::ProPhotoRgb => "ProPhoto RGB",
+        }
+    }
+
     /// Infer primaries from a color space description string.
     pub fn from_description(desc: Option<&str>) -> Self {
         match desc {

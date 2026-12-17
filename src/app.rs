@@ -1392,10 +1392,13 @@ impl eframe::App for HdrViewerApp {
                                     },
                                 );
                             });
-                            if let Some(cs) = &img.color_space {
-                                let cs_line = match &img.alt_color_space {
-                                    Some(acs) if acs != cs => format!("{cs}  →  {acs}"),
-                                    _ => cs.clone(),
+                            if img.color_space.is_some() || img.alt_color_space.is_some() {
+                                let base_name = img.base_primaries().display_name();
+                                let hdr_name = img.hdr_primaries().display_name();
+                                let cs_line = if hdr_name != base_name {
+                                    format!("{base_name}  →  {hdr_name}")
+                                } else {
+                                    base_name.to_string()
                                 };
                                 ui.label(egui::RichText::new(cs_line).small().weak());
                             }
