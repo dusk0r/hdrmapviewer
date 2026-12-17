@@ -233,6 +233,41 @@ impl GainMapMetadata {
         }
     }
 
+    /// ISO 21496-1 display-adaptation weight factor (Android Ultra HDR spec).
+    ///
+    /// `display_boost_log2` is log2 of the ratio between the target display's
+    /// HDR white and SDR white (e.g. 0.0 = SDR display, `hdr_capacity_max` =
+    /// full content boost). Returns the weight in `[0, 1]` that scales
+    /// `log_boost` before applying `exp2`.
+    pub fn weight_factor(&self, display_boost_log2: f32) -> f32 {
+        let cap_min = self.hdr_capacity_min;
+        let cap_max = self.hdr_capacity_max;
+        let clamped = if cap_max <= cap_min + 1e-6 {
+            if display_boost_log2 >= cap_max {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ((display_boost_log2 - cap_min) / (cap_max - cap_min)).clamp(0.0, 1.0)
+        };
+        if self.base_rendition_is_hdr {
+            1.0 - clamped
+        } else {
+            clamped
+        }
+    }
+
+    /// Default display boost (log2) for full-content HDR rendering:
+    /// `hdr_capacity_max`, falling back to `gain_map_max` when unset.
+    pub fn default_display_boost(&self) -> f32 {
+        if self.hdr_capacity_max > 0.0 {
+            self.hdr_capacity_max
+        } else {
+            self.gain_map_max
+        }
+    }
+
     /// log2 of the gain for a gain-map sample in [0, 1] (single-channel / channel 0).
     pub fn log2_gain(&self, sample: f32) -> f32 {
         self.log2_gain_channel(0, sample)
@@ -368,6 +403,10 @@ pub struct HdrPixel {
 
 /// Core per-pixel HDR evaluation shared by both the LUT-accelerated batch
 /// [`HdrEvaluator`] and the zero-setup [`eval_single_pixel`] hover helper.
+///
+/// `weight_factor` is the ISO 21496-1 display-adaptation weight in `[0, 1]`
+/// (1.0 = full content boost). When `meta.base_rendition_is_hdr` is true the
+/// base image is already the HDR rendition and no gain boost is applied.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_hdr_core(
@@ -379,11 +418,39 @@ fn eval_hdr_core(
     gain_sample_rgb: Option<[u8; 3]>,
     log2_gain_mono: f32,
     log2_gain_rgb: Option<[f32; 3]>,
+    weight_factor: f32,
 ) -> HdrPixel {
     use crate::colorspace::{mat3_mul, GainColorSpace, P3_LUMA, P3_TO_SRGB, SRGB_TO_P3};
     let base_luma = base_primaries.luma_weights();
 
-    if let Some(lg) = log2_gain_rgb {
+    // When the base rendition is already HDR, the base image is the HDR result
+    // (gain map encodes the inverse HDR→SDR direction, not applied here).
+    if meta.base_rendition_is_hdr {
+        let hdr_lum =
+            (base_luma[0] * sdr_lin[0] + base_luma[1] * sdr_lin[1] + base_luma[2] * sdr_lin[2])
+                .max(1e-9);
+        let hdr_srgb = base_primaries.to_srgb_linear(sdr_lin).map(|v| v.max(0.0));
+        let eff_lg = match log2_gain_rgb {
+            Some(lg) => base_luma[0] * lg[0] + base_luma[1] * lg[1] + base_luma[2] * lg[2],
+            None => log2_gain_mono,
+        };
+        return HdrPixel {
+            hdr_srgb,
+            hdr_primaries_rgb: sdr_lin.map(|v| v.max(0.0)),
+            hdr_lin_lum: hdr_lum,
+            eff_log2_gain: eff_lg,
+            gain_sample,
+            gain_sample_rgb,
+            log2_gain_rgb,
+        };
+    }
+
+    // Apply display-adaptation weight to the log2 gains.
+    let w = weight_factor.clamp(0.0, 1.0);
+    let lg_rgb = log2_gain_rgb.map(|lg| [lg[0] * w, lg[1] * w, lg[2] * w]);
+    let lg_mono = log2_gain_mono * w;
+
+    if let Some(lg) = lg_rgb {
         let eff_lg = base_luma[0] * lg[0] + base_luma[1] * lg[1] + base_luma[2] * lg[2];
         match gain_cs {
             GainColorSpace::AlternateDisplayP3 => {
@@ -424,14 +491,14 @@ fn eval_hdr_core(
     } else {
         let sdr_lin_lum =
             base_luma[0] * sdr_lin[0] + base_luma[1] * sdr_lin[1] + base_luma[2] * sdr_lin[2];
-        let hdr_lum = apply_gain_linear(sdr_lin_lum, log2_gain_mono, meta).max(1e-9);
-        let hdr_rgb = sdr_lin.map(|c| apply_gain_linear(c, log2_gain_mono, meta).max(0.0));
+        let hdr_lum = apply_gain_linear(sdr_lin_lum, lg_mono, meta).max(1e-9);
+        let hdr_rgb = sdr_lin.map(|c| apply_gain_linear(c, lg_mono, meta).max(0.0));
         let hdr_srgb = base_primaries.to_srgb_linear(hdr_rgb).map(|v| v.max(0.0));
         HdrPixel {
             hdr_srgb,
             hdr_primaries_rgb: hdr_rgb,
             hdr_lin_lum: hdr_lum,
-            eff_log2_gain: log2_gain_mono,
+            eff_log2_gain: lg_mono,
             gain_sample,
             gain_sample_rgb: None,
             log2_gain_rgb: None,
@@ -448,14 +515,30 @@ pub struct HdrEvaluator<'a> {
     lin_lut: [f32; 256],
     gain_lut: [f32; 256],
     gain_luts_rgb: [[f32; 256]; 3],
+    /// ISO 21496-1 display-adaptation weight (1.0 = full content boost).
+    weight_factor: f32,
 }
 
 impl<'a> HdrEvaluator<'a> {
     pub fn new(img: &'a crate::model::LoadedImage) -> Self {
+        // Default display boost = full content boost (hdr_capacity_max, or
+        // gain_map_max when capacities are unset) so weight_factor = 1.0.
+        let display_boost = img
+            .metadata
+            .as_ref()
+            .map(GainMapMetadata::default_display_boost)
+            .unwrap_or(0.0);
+        Self::with_display_boost(img, display_boost)
+    }
+
+    /// Create an evaluator with a specific display boost (log2 of display HDR/SDR
+    /// white ratio). `hdr_capacity_max` (the default) renders at full content boost.
+    pub fn with_display_boost(img: &'a crate::model::LoadedImage, display_boost_log2: f32) -> Self {
         let meta = img.metadata.clone().unwrap_or_default();
         let base_primaries = img.base_primaries();
         let gain_lut = meta.gain_lut();
         let gain_luts_rgb = meta.gain_luts_rgb();
+        let weight_factor = meta.weight_factor(display_boost_log2);
         Self {
             meta,
             gm: img.gain_map.as_ref(),
@@ -464,6 +547,7 @@ impl<'a> HdrEvaluator<'a> {
             lin_lut: base_primaries.transfer().to_linear_lut(),
             gain_lut,
             gain_luts_rgb,
+            weight_factor,
         }
     }
 
@@ -473,6 +557,11 @@ impl<'a> HdrEvaluator<'a> {
 
     pub fn lin_lut(&self) -> &[f32; 256] {
         &self.lin_lut
+    }
+
+    /// The display-adaptation weight factor in use.
+    pub fn weight_factor(&self) -> f32 {
+        self.weight_factor
     }
 
     /// Evaluate pixel index `i` with 8-bit base color `[r, g, b]` using LUTs.
@@ -504,6 +593,7 @@ impl<'a> HdrEvaluator<'a> {
                         Some([sr as u8, sg as u8, sb as u8]),
                         0.0,
                         Some(lg),
+                        self.weight_factor,
                     )
                 } else {
                     eval_hdr_core(
@@ -515,6 +605,7 @@ impl<'a> HdrEvaluator<'a> {
                         None,
                         self.gain_lut[s],
                         None,
+                        self.weight_factor,
                     )
                 }
             }
@@ -527,6 +618,7 @@ impl<'a> HdrEvaluator<'a> {
                 None,
                 0.0,
                 None,
+                self.weight_factor,
             ),
         }
     }
@@ -567,6 +659,7 @@ pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]
                     Some(s_rgb),
                     0.0,
                     Some(lg),
+                    m.weight_factor(m.default_display_boost()),
                 )
             } else {
                 let lg = m.log2_gain(s8 as f32 / 255.0);
@@ -579,6 +672,7 @@ pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]
                     None,
                     lg,
                     None,
+                    m.weight_factor(m.default_display_boost()),
                 )
             }
         }
@@ -593,6 +687,7 @@ pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]
                 None,
                 0.0,
                 None,
+                1.0,
             )
         }
         (None, _) => eval_hdr_core(
@@ -604,6 +699,7 @@ pub fn eval_single_pixel(img: &crate::model::LoadedImage, i: usize, rgb: [u8; 3]
             None,
             0.0,
             None,
+            1.0,
         ),
     }
 }
@@ -694,5 +790,110 @@ mod tests {
         // At sample=0.5, bt709_to_linear(0.5) ≈ 0.2596, factor ≈ 1 + 7*0.2596 ≈ 2.817
         let mid_factor = 2f32.powf(m.log2_gain(0.5));
         assert!((mid_factor - (1.0 + 7.0 * bt709_to_linear(0.5))).abs() < 1e-4);
+    }
+
+    #[test]
+    fn weight_factor_full_boost_is_one() {
+        let mut m = meta(0.0, 2.3, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 2.3;
+        assert!((m.weight_factor(2.3) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weight_factor_sdr_display_is_zero() {
+        let mut m = meta(0.0, 2.3, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 2.3;
+        assert!((m.weight_factor(0.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weight_factor_midpoint() {
+        let mut m = meta(0.0, 2.0, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 2.0;
+        // display_boost = 1.0 (halfway) -> weight = 0.5
+        assert!((m.weight_factor(1.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weight_factor_clamped() {
+        let mut m = meta(0.0, 2.0, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 2.0;
+        assert!((m.weight_factor(5.0) - 1.0).abs() < 1e-6);
+        assert!((m.weight_factor(-1.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weight_factor_inverted_when_base_is_hdr() {
+        let mut m = meta(0.0, 2.0, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 2.0;
+        m.base_rendition_is_hdr = true;
+        // When base is HDR: weight = 1 - clamp(unclamped)
+        assert!((m.weight_factor(2.0) - 0.0).abs() < 1e-6);
+        assert!((m.weight_factor(0.0) - 1.0).abs() < 1e-6);
+        assert!((m.weight_factor(1.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn base_rendition_is_hdr_skips_gain_boost() {
+        // When base_rendition_is_hdr, the base image is already HDR —
+        // eval_hdr_core should return the base values without applying gain.
+        let mut m = meta(0.0, 4.0, 1.0);
+        m.base_rendition_is_hdr = true;
+        let base_lin = [0.5f32, 0.3, 0.1];
+        let hp = eval_hdr_core(
+            base_lin,
+            crate::colorspace::ColorPrimaries::Srgb,
+            crate::colorspace::GainColorSpace::Base,
+            &m,
+            Some(255),
+            None,
+            4.0, // log2_gain_mono = 4.0 (would be 16x boost if applied)
+            None,
+            1.0,
+        );
+        // HDR should equal base (no boost applied)
+        assert!((hp.hdr_primaries_rgb[0] - 0.5).abs() < 1e-6);
+        assert!((hp.hdr_primaries_rgb[1] - 0.3).abs() < 1e-6);
+        assert!((hp.hdr_primaries_rgb[2] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weight_factor_handles_zero_span_capacity() {
+        let mut m = meta(0.0, 2.0, 1.0);
+        m.hdr_capacity_min = 0.0;
+        m.hdr_capacity_max = 0.0;
+        assert!((m.weight_factor(m.default_display_boost()) - 1.0).abs() < 1e-6);
+        assert!((m.weight_factor(0.0) - 1.0).abs() < 1e-6);
+
+        m.hdr_capacity_min = 1.0;
+        m.hdr_capacity_max = 1.0;
+        assert!((m.weight_factor(1.0) - 1.0).abs() < 1e-6);
+        assert!((m.weight_factor(0.5) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn base_rendition_is_hdr_rgb_preserves_luma_eff_log2_gain() {
+        let mut m = meta(-2.0, 0.0, 1.0);
+        m.base_rendition_is_hdr = true;
+        let lg = [-1.0f32, -2.0, -0.5];
+        let hp = eval_hdr_core(
+            [0.5, 0.3, 0.1],
+            crate::colorspace::ColorPrimaries::Srgb,
+            crate::colorspace::GainColorSpace::Base,
+            &m,
+            Some(128),
+            Some([128, 64, 192]),
+            0.0,
+            Some(lg),
+            1.0,
+        );
+        let luma = crate::colorspace::ColorPrimaries::Srgb.luma_weights();
+        let expected = luma[0] * lg[0] + luma[1] * lg[1] + luma[2] * lg[2];
+        assert!((hp.eff_log2_gain - expected).abs() < 1e-6);
     }
 }

@@ -44,29 +44,77 @@ pub fn parse_annex_c2(payload: &[u8]) -> Result<(GainMapMetadata, usize), String
             "C.2: unsupported minimum_version {minimum_version}"
         ));
     }
+    // Forward compatibility: writer_version > 0 may append fields; we parse v0.
     let _writer_version = u16be(payload, 2)?;
     let flags = *payload
         .get(4)
         .ok_or_else(|| "C.2: truncated (flags)".to_string())?;
     let is_multichannel = flags & 0x80 != 0;
     let use_base_colour_space = flags & 0x40 != 0;
+    // Bit 2 (0x04): backwardDirection — base rendition is HDR, gain map goes HDR→SDR.
+    let backward_direction = flags & 0x04 != 0;
+    // Bit 3 (0x08): useCommonDenominator — single shared denominator after flags.
+    let use_common_denominator = flags & 0x08 != 0;
     let channel_count = if is_multichannel { 3 } else { 1 };
 
-    // Per ISO 21496-1 Annex C.2, headroom values are already in log2 (stops).
-    let base_hdr_headroom = unsigned_rational(payload, 5)?;
-    let alternate_hdr_headroom = unsigned_rational(payload, 13)?;
+    let mut at = 5usize;
+    let base_hdr_headroom: f64;
+    let alternate_hdr_headroom: f64;
+    let mut ch_data: Vec<(f64, f64, f64, f64, f64)>;
+    if use_common_denominator {
+        // Common denominator layout: one u32 denominator, then numerators only.
+        let common_den = u32be(payload, at)? as f64;
+        if common_den == 0.0 {
+            return Err("C.2: zero common denominator".to_string());
+        }
+        at += 4;
+        let base_hh_num = u32be(payload, at)? as f64;
+        at += 4;
+        let alt_hh_num = u32be(payload, at)? as f64;
+        at += 4;
+        base_hdr_headroom = base_hh_num / common_den;
+        alternate_hdr_headroom = alt_hh_num / common_den;
+        ch_data = Vec::with_capacity(channel_count);
+        for _ in 0..channel_count {
+            let min = u32be(payload, at)? as i32 as f64 / common_den;
+            at += 4;
+            let max = u32be(payload, at)? as i32 as f64 / common_den;
+            at += 4;
+            let gamma = u32be(payload, at)? as f64 / common_den;
+            at += 4;
+            let base_off = u32be(payload, at)? as i32 as f64 / common_den;
+            at += 4;
+            let alt_off = u32be(payload, at)? as i32 as f64 / common_den;
+            at += 4;
+            ch_data.push((min, max, gamma, base_off, alt_off));
+        }
+    } else {
+        // Standard layout: independent rational (numerator + denominator) per field.
+        // Per ISO 21496-1 Annex C.2, headroom values are already in log2 (stops).
+        base_hdr_headroom = unsigned_rational(payload, at)?;
+        at += 8;
+        alternate_hdr_headroom = unsigned_rational(payload, at)?;
+        at += 8;
+        ch_data = Vec::with_capacity(channel_count);
+        for _ in 0..channel_count {
+            let min = signed_rational(payload, at)?;
+            at += 8;
+            let max = signed_rational(payload, at)?;
+            at += 8;
+            let gamma = unsigned_rational(payload, at)?;
+            at += 8;
+            let base_off = signed_rational(payload, at)?;
+            at += 8;
+            let alt_off = signed_rational(payload, at)?;
+            at += 8;
+            ch_data.push((min, max, gamma, base_off, alt_off));
+        }
+    }
 
-    let mut at = 21usize;
-    let ch = |o: usize| -> Result<(f64, f64, f64, f64, f64), String> {
-        Ok((
-            signed_rational(payload, at + o)?,
-            signed_rational(payload, at + o + 8)?,
-            unsigned_rational(payload, at + o + 16)?,
-            signed_rational(payload, at + o + 24)?,
-            signed_rational(payload, at + o + 32)?,
-        ))
-    };
-    let base_rendition_is_hdr = base_hdr_headroom > alternate_hdr_headroom;
+    // BaseRenditionIsHDR comes from the backwardDirection flag (bit 2) or
+    // the ISO 21496-1 headroom order (base_hdr_headroom > alternate_hdr_headroom).
+    let base_rendition_is_hdr = backward_direction || base_hdr_headroom > alternate_hdr_headroom;
+
     let to_params = |(min, max, gamma, base_off, alt_off): (f64, f64, f64, f64, f64)| {
         let (offset_sdr, offset_hdr) = if base_rendition_is_hdr {
             (alt_off as f32, base_off as f32)
@@ -81,21 +129,15 @@ pub fn parse_annex_c2(payload: &[u8]) -> Result<(GainMapMetadata, usize), String
             offset_hdr,
         }
     };
-    let c0 = to_params(ch(0)?);
+    let c0 = to_params(ch_data[0]);
     let channels = if is_multichannel {
-        let c1 = to_params(ch(40)?);
-        let c2 = to_params(ch(80)?);
-        Some([c0, c1, c2])
+        Some([c0, to_params(ch_data[1]), to_params(ch_data[2])])
     } else {
         None
     };
-    at += 40 * channel_count;
 
-    let (hdr_capacity_min, hdr_capacity_max) = if base_rendition_is_hdr {
-        (alternate_hdr_headroom as f32, base_hdr_headroom as f32)
-    } else {
-        (base_hdr_headroom as f32, alternate_hdr_headroom as f32)
-    };
+    let hdr_capacity_min = base_hdr_headroom.min(alternate_hdr_headroom) as f32;
+    let hdr_capacity_max = base_hdr_headroom.max(alternate_hdr_headroom) as f32;
 
     let meta = GainMapMetadata {
         version: format!("ISO 21496-1 C.2 (min version {minimum_version})"),
@@ -247,6 +289,69 @@ mod tests {
         let mut bytes = write_annex_c2_mono(0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0);
         bytes[1] = 1; // minimum_version = 1
         assert!(parse_annex_c2(&bytes).is_err());
+    }
+
+    #[test]
+    fn accepts_future_writer_version() {
+        let mut bytes = write_annex_c2_mono(0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0);
+        bytes[3] = 2; // writer_version = 2 (backwards-compatible extension)
+        let (m, _) = parse_annex_c2(&bytes).unwrap();
+        assert!((m.gain_map_max - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_backward_direction_flag() {
+        // flags bit 2 (0x04) = backwardDirection => base_rendition_is_hdr = true
+        // Use distinct base/alt offsets and realistic HDR base headroom (2.3 -> 0.0).
+        let mut bytes = write_annex_c2_mono(-2.3, 0.0, 1.0, 0.02, 0.01, 2.3, 0.0);
+        bytes[4] |= 0x04; // set backwardDirection
+        let (m, _) = parse_annex_c2(&bytes).unwrap();
+        assert!(m.base_rendition_is_hdr);
+        // offsets are swapped: offset_sdr comes from alt_off, offset_hdr from base_off
+        assert!((m.offset_sdr - 0.01).abs() < 1e-5);
+        assert!((m.offset_hdr - 0.02).abs() < 1e-5);
+        // hdr_capacity stays ordered: min <= max
+        assert!((m.hdr_capacity_min - 0.0).abs() < 1e-6);
+        assert!((m.hdr_capacity_max - 2.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn detects_base_rendition_is_hdr_when_both_headrooms_positive() {
+        // Standard ISO 21496-1 HDR base with alternate_hdr_headroom > 0.0
+        let bytes = write_annex_c2_mono(-2.5, 0.0, 1.0, 0.02, 0.01, 3.0, 0.5);
+        let (m, _) = parse_annex_c2(&bytes).unwrap();
+        assert!(m.base_rendition_is_hdr);
+        assert!((m.hdr_capacity_min - 0.5).abs() < 1e-4);
+        assert!((m.hdr_capacity_max - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_common_denominator_layout() {
+        // Build a common-denominator payload manually (flags bit 3 = 0x08)
+        const SCALE: u32 = 1_000_000;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u16.to_be_bytes()); // minimum_version
+        out.extend_from_slice(&0u16.to_be_bytes()); // writer_version
+        out.push(0x08); // flags: mono, useCommonDenominator
+        out.extend_from_slice(&SCALE.to_be_bytes()); // common denominator
+                                                     // base_hdr_headroom = 0.0
+        out.extend_from_slice(&0u32.to_be_bytes());
+        // alternate_hdr_headroom = 2.3
+        out.extend_from_slice(&((2.3 * SCALE as f64).round() as u32).to_be_bytes());
+        // channel 0: min=0.0, max=2.3, gamma=1.0, base_off=1/64, alt_off=1/64
+        out.extend_from_slice(&0i32.to_be_bytes()); // min
+        out.extend_from_slice(&((2.3 * SCALE as f64).round() as i32).to_be_bytes()); // max
+        out.extend_from_slice(&SCALE.to_be_bytes()); // gamma = 1.0
+        out.extend_from_slice(&((1.0 / 64.0 * SCALE as f64).round() as i32).to_be_bytes()); // base_off
+        out.extend_from_slice(&((1.0 / 64.0 * SCALE as f64).round() as i32).to_be_bytes()); // alt_off
+        let (m, consumed) = parse_annex_c2(&out).unwrap();
+        assert_eq!(consumed, out.len());
+        assert!((m.gain_map_max - 2.3).abs() < 1e-4);
+        assert!((m.gamma - 1.0).abs() < 1e-5);
+        assert!((m.offset_sdr - 1.0 / 64.0).abs() < 1e-5);
+        assert!((m.hdr_capacity_max - 2.3).abs() < 1e-4);
+        assert!(!m.base_rendition_is_hdr);
+        assert!(!m.multichannel);
     }
 
     #[test]
