@@ -1,65 +1,46 @@
 # hdrmapviewer
 
-Desktop- und Web-Anwendung zum Öffnen, Visualisieren und Analysieren von **Ultra-HDR-Bildern** mit **ISO-21496-1-Gain-Map** (inkl. 1-Kanal- und 3-Kanal-RGB-Gain-Maps sowie Apple HDR Gain Maps).
+**English** | [Deutsch](README.de.md)
 
-Alle Bildformate werden mit **bestehenden, reinen Rust-Crates** ohne C-Toolchain dekodiert. In der Web-Version (WebAssembly) laufen Dekodierung und Analyse vollständig lokal im Browser – es werden keine Bilder hochgeladen.
+**hdrmapviewer** is a desktop and web (WebAssembly) application for opening, **visualizing, and analyzing gain maps** in Ultra HDR images.
 
-## Unterstützte Formate
+It reveals which regions of an image are boosted above SDR reference white (or attenuated) by an embedded gain map, how much of the available HDR headroom is utilized, and which metadata, luminance distributions, and color gamuts are encoded in the file. All formats are decoded locally using pure-Rust crates—in the web version, no images ever leave the browser.
 
-| Format | Container / Metadaten | Decoder (pure Rust) |
+![HDR glow view with analysis panel](docs/screenshots/overlay_hdrglow.png)
+*Visualization of HDR regions above SDR white (HDR glow) alongside luminance analysis, histograms, and the CIE 1931 xy chromaticity diagram.*
+
+## What Are Gain Maps?
+
+A **gain map** (standardized in **ISO 21496-1**) enables backward-compatible HDR imagery within standard image containers:
+
+- **SDR base image:** The file stores a conventional SDR rendition that displays accurately on any standard screen.
+- **Embedded gain map:** An additional, typically compact auxiliary image is stored alongside the base image—either as a single-channel grayscale map (luminance gain) or a three-channel RGB map (per-channel adjustment, including wide color gamut expansion).
+- **Metadata:** Parameters such as minimum/maximum gain (in stops / EV), gamma, SDR/HDR offsets, and capacity headroom mathematically define how each base pixel is combined with the gain map to reconstruct HDR luminance and color.
+
+An HDR-capable display scales the gain map to match its available peak brightness (headroom), rendering specular highlights such as sunlight, reflections, or light sources with detail well above SDR white, while SDR devices simply ignore the gain map.
+
+![Color-scale overlay above SDR white](docs/screenshots/overlay_colorscale.png)
+*Color-scale visualization of HDR luminance overshoot above SDR white with a dynamic legend.*
+
+## Supported Formats
+
+All supported image formats are decoded without a C toolchain using existing pure-Rust crates:
+
+| Format | Container / Gain Map Metadata | Decoder (pure Rust) |
 | --- | --- | --- |
 | **JPEG** (Ultra HDR) | APP1 XMP (`hdrgm:*`), APP2 MPF, APP2 ISO 21496-1, XMP `Container:Directory` | `image` |
 | **AVIF** | ISOBMFF (`tmap` + `auxC` ISO 21496-1) | `avif-rust` |
 | **HEIF / HEIC** | ISOBMFF (`tmap`, `auxC` ISO 21496-1, Apple `hdrgainmap` + XMP / MakerNote) | `heic-rs` |
-| **JPEG XL** | JXL-Container (`jhgm` ISO 21496-1 Annex C.2) & Raw Codestream | `jxl-oxide` |
+| **JPEG XL** | JXL container (`jhgm` ISO 21496-1 Annex C.2) & raw codestream | `jxl-oxide` |
+| **PNG** | Android HDR screenshot / W3C (`gmAP` + `gdAT` ISO 21496-1 Annex C.2), XMP `iTXt` (`hdrgm:*`) | `image` |
 
-## Funktionen
+## Further Documentation & Licenses
 
-- **Ansichten & Overlays:** SDR-Basisbild, HDR-Vorschau, Gain-Map (Mono/RGB), Pink-Overlay, Farbskala (HDR-Overshoot & alle Pixel), HDR-Leuchten, Wide-Gamut-Leuchten sowie kombinierte HDR-vs.-Wide-Gamut-Ansicht.
-- **Analyse & Messwerkzeuge:**
-  - SDR-, HDR- (log2-EV / cd/m²) und Gain-Histogramme mit interaktiven Mess-Tooltips.
-  - CIE-1931-xy-Farbdiagramm mit sRGB-, Display-P3- und BT.2020-Gamut-Dreiecken und Hover-Abfrage.
-  - Pixel-Inspector mit Klick-zum-Pinnen (Fadenkreuz), Mauszeiger-Readout und Zwischenablage-Export.
-- **Bedienung:** Stufenloser mauszentrierter Zoom (`10%–1600%`), Drag-Panning, automatische `NEAREST`-Pixel-Filterung ab `200%` Zoom, `Ctrl`-Taste für schnellen Original-Vergleich, Tastaturkürzel (`1`–`9`, `0`/`F`, `=`, `+`/`-`, `Tab`, `Esc`, `←`/`→`).
-- **Mehrsprachig:** Deutsch, Englisch, Französisch und Italienisch (automatische Sprach-Erkennung + Umschalter).
+- Building, running, CLI & tests: [BUILD.md](BUILD.md)
+- Architecture overview (German): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Project license: [MIT](LICENSE)
+- Full third-party licenses: [licenses.txt](licenses.txt)
 
-## Lokal bauen & starten
+## AI Usage
 
-### Desktop-App
-
-```bash
-cargo run --release
-```
-
-### Headless-CLI (`hdrinfo`)
-
-```bash
-cargo run --release --bin hdrinfo -- samples/ultrahdr/sample_01.jpg
-```
-
-### Web-Version (WASM)
-
-Voraussetzung: `rustup target add wasm32-unknown-unknown` und [Trunk](https://trunkrs.dev/).
-
-```bash
-cd web
-trunk serve
-```
-
-## Tests & Qualitätssicherung
-
-```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo check --target wasm32-unknown-unknown
-cargo check --manifest-path web/Cargo.toml --target wasm32-unknown-unknown
-```
-
-## Architektur & Lizenzen
-
-- Architekturübersicht: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Projektlizenz: [MIT](LICENSE)
-- Vollständige Drittanbieter-Lizenzen: [licenses.txt](licenses.txt) (aktualisierbar via `cargo run --bin gen_licenses`)
-
-## AI Verwendung
-Dieses Projekt wurde mit KI-Unterstützung entwickelt.
+This project was developed with AI assistance.

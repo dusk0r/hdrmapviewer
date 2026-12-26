@@ -22,7 +22,8 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
 - `samples/embedded_sample.jpg` – kompaktes (max. 1280 px) Ultra-HDR-JPEG für „Beispiel laden“ (Desktop & WASM)
 - `samples/{sdr,avif,heic,jxl}/` – daraus abgeleitete eigene Testdateien für alle Formate (erzeugt via `cargo run --bin prepare_samples` + lokalem `ffmpeg`)
 - `samples_archive/` – lokal archivierte Alt-/Fremddateien (über `.gitignore` von Git und Tests ausgeschlossen)
-- `docs/` – Architektur- und Design-Dokumente (`ARCHITECTURE.md`)
+- `docs/` – Architektur- und Design-Dokumente (`ARCHITECTURE.md`) sowie Screenshots (`docs/screenshots/`)
+- `BUILD.md` – englische Build-, Test- und Tooling-Anleitung
 
 ## Format-Erkennung (Sniffing der Magic Bytes)
 - JPEG: `FF D8 FF`
@@ -33,7 +34,7 @@ Rust-Desktop-App zum Öffnen, Anzeigen und Analysieren von Ultra-HDR-Bildern
   (Raw Codestream)
 
 ## Format-Backends (Details in docs/ARCHITECTURE.md)
-Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Result<DecodedImage, String>`); EXIF-Orientierung (`rotate::orient_owned`) und Gain-Map-Resampling (`Mono`/`Rgb`) laufen zentral in `model::finalize_decoded`.
+Alle fünf Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Result<DecodedImage, String>`); EXIF-Orientierung (`rotate::orient_owned`) und Gain-Map-Resampling (`Mono`/`Rgb`) laufen zentral in `model::finalize_decoded`.
 - **jpeg** (`src/jpeg.rs`): APP1-XMP (`hdrgm:*`) + APP2-MPF (`mpf::locate_secondary_jpeg`) +
   APP2 ISO-21496-1-Binärmetadaten + XMP `Container:Directory`
   (`Item:Semantic="GainMap"`, `Item:Length`)
@@ -58,15 +59,17 @@ Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Resul
   (`hvc1`/`grid`) werden über das gemeinsame `decode_heif_gain_frame` dekodiert und mit
   `clap`/`irot`/`imir` ausgerichtet.
 
-## Features
+## Features & UI-Entscheidungen
+- **Ansichten & Overlays (9 Modi in `render::ViewMode`):** SDR-Basisbild, HDR-Vorschau, Gain-Map (Mono/RGB), Pink-Overlay, Farbskala (HDR-Overshoot), Farbskala (alle Pixel), HDR-Leuchten, Wide-Gamut-Leuchten sowie kombinierte HDR-vs.-Wide-Gamut-Ansicht.
+- **Bedienung & Viewport-UX:** Stufenloser mauszentrierter Zoom (`10%–1600%`), Drag-Panning, automatische `NEAREST`-Pixel-Filterung ab `200%` Zoom, `Ctrl`-Taste gedrückt halten für schnellen Original-SDR-Vergleich, Tastaturkürzel (`1`–`9`, `0`/`F`, `=`, `+`/`-`, `Tab`, `Esc`, `←`/`→`), kompaktes/mobiles Layout unterhalb von `760 px` Viewport-Breite.
 - EXIF-Orientierung (Tag 0x0112) wird auf Basisbild **und** Gain Map angewendet
   (`src/exif.rs`, `src/rotate.rs`), Overlays bleiben dadurch deckungsgleich.
 - Komprimierte Gain-Map-Grösse wird angezeigt (`LoadedImage::gain_map_bytes`):
   JPEG = MPF-Item-Length / XMP `Item:Length`, AVIF = `iloc`-Extent des
-  Gain-Map-Items, JXL = Codestream-Länge in der `jhgm`-Box. Zusätzlich
+  Gain-Map-Items, JXL = Codestream-Länge in der `jhgm`-Box, PNG = Grösse des eingebetteten Gain-Map-PNGs im `gdAT`-Chunk. Zusätzlich
   `LoadedImage::gain_map_size_percent()`: um wie viel % die Gain Map die Datei
   vergrössert (komprimiert, relativ zum Rest der Datei: `gm / (file - gm)`).
-- HDR-Histogramm: Achse läuft von komplett schwarz (log2 ≈ -15) bis zur
+- Histogramme (SDR, HDR in log2-EV / cd/m², Gain) mit interaktiven Mess-Tooltips. HDR-Histogramm: Achse läuft von komplett schwarz (log2 ≈ -15) bis zur
   hellsten HDR-Farbe im Bild (`Analysis::hdr_axis_max`); darunter markiert ein
   schmaler Streifen den SDR-Bereich (bis SDR-Weiss, log2 = 0), die Skala steht
   unterhalb des Streifens.
@@ -77,13 +80,15 @@ Alle vier Formate implementieren `model::FormatBackend` (`decode(&[u8]) -> Resul
   damit die Overlay-Farbe klar hervortritt.
 - Schwebende Legenden im Bild-Viewport (`hist_widget::color_scale_overlay`,
   `hist_widget::hdr_gamut_legend_overlay`) sowie CIE-1931-xy-Farbdiagramm
-  (`hist_widget::cie_chromaticity_diagram`) im Info-Panel.
+  (`hist_widget::cie_chromaticity_diagram`) mit sRGB-, Display-P3- und
+  BT.2020-Gamut-Dreiecken und Hover-Abfrage im Info-Panel.
 - Mehrsprachige GUI (`src/i18n.rs`: DE/EN/FR/IT, Fallback EN, automatische
   Locale-Erkennung via `sys-locale` + manueller Umschalter in der Top-Leiste).
 - Zusatz-Overlay „Farbskala (alle Pixel)“ (`ViewMode::OverlayColorScaleAll`):
   wendet den Gain auf **jeden** Pixel an (heller/dunkler um 2^log2-Gain) und
   färbt mit der Farbskala nach signiertem Gain (Metadaten-Bereich auf [0,1]).
-- Mauszeiger-Readout im Info-Panel (`analyze::pixel_info`): Pixel-Koords, SDR
+- Pixel-Inspector & Mauszeiger-Readout im Info-Panel (`analyze::pixel_info`):
+  Klick-zum-Pinnen (Fadenkreuz), Zwischenablage-Export, Pixel-Koords, SDR
   (RGB/Luma/cd/m²), Gain 2^log2, HDR-Luminanz und absolute Änderung (Δ log2).
   Zusätzlich markiert eine gelbe Marker-Linie im SDR- und HDR-Histogramm
   (`hist_widget::histogram(..., marker)`) die Position des überfahrenen Pixels.
