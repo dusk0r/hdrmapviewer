@@ -2,6 +2,9 @@
 
 [English](README.md) | **Deutsch**
 
+> [!TIP]
+> **[Direkt im Browser ausprobieren →](https://dusk0r.github.io/hdrmapviewer/)** – ohne Installation.
+
 **hdrmapviewer** ist eine Desktop- und Web-Anwendung (WebAssembly) zum Öffnen, **Visualisieren und Analysieren von Gain Maps** in Ultra-HDR-Bildern.
 
 Die Anwendung macht sichtbar, welche Bildbereiche durch eine eingebettete Gain Map über normales SDR-Weiss hinaus angehoben (oder abgedunkelt) werden, wie stark der verfügbare HDR-Headroom genutzt wird und welche Metadaten, Helligkeitsverteilungen und Farbräume in einer Bilddatei stecken. Alle Formate werden vollständig lokal mit reinen Rust-Crates dekodiert – in der Web-Version verlassen keine Bilder den Browser.
@@ -24,9 +27,7 @@ Ein HDR-fähiges Display skaliert die Gain Map passend zu seiner eigenen Spitzen
 
 ## Unterstützte Formate
 
-Alle unterstützten Bildformate werden ohne C-Toolchain mit bestehenden, reinen Rust-Crates dekodiert:
-
-| Format | Container / Gain-Map-Metadaten | Decoder (pure Rust) |
+| Format | Container / Gain-Map-Metadaten | Decoder |
 | --- | --- | --- |
 | **JPEG** (Ultra HDR) | APP1 XMP (`hdrgm:*`), APP2 MPF, APP2 ISO 21496-1, XMP `Container:Directory` | `image` |
 | **AVIF** | ISOBMFF (`tmap` + `auxC` ISO 21496-1) | `avif-rust` |
